@@ -317,6 +317,10 @@ class Lisun_Manual_Glossary_Apply {
         $details = json_decode((string) ($batch['details_json'] ?? ''), true);
         $details = is_array($details) ? $details : [];
         $term_id = (string) ($batch['term_id'] ?? '');
+        // 历史批次的 term_id 曾被写成 0，回退到批次 JSON 里的真实术语 ID。
+        if ($term_id === '' || $term_id === '0') {
+            $term_id = (string) (is_array($details['term'] ?? null) ? ($details['term']['term_id'] ?? '') : '');
+        }
         $revision = (int) ($batch['glossary_revision'] ?? 0);
         $batch_term_revision = (int) ($details['term']['term_revision'] ?? 0);
         $has_term_revision = is_array($details['term'] ?? null)
@@ -365,6 +369,14 @@ class Lisun_Manual_Glossary_Apply {
         }
         $batch = self::get_batch($batch_id);
         if (!$batch) wp_send_json_error(['message' => '批次不存在']);
+
+        // 历史批次的 term_id 曾被写成 0，回退到批次 JSON 里的真实术语 ID。
+        $batch_details = json_decode((string) ($batch['details_json'] ?? ''), true);
+        $batch_details = is_array($batch_details) ? $batch_details : [];
+        $batch_term_id = (string) ($batch['term_id'] ?? '');
+        if ($batch_term_id === '' || $batch_term_id === '0') {
+            $batch_term_id = (string) (is_array($batch_details['term'] ?? null) ? ($batch_details['term']['term_id'] ?? '') : '');
+        }
 
         // Run the actual rollback.
         $result = Lisun_Manual_Translate::undo_glossary_apply($post_id, $applied_revision_id);
@@ -482,7 +494,7 @@ class Lisun_Manual_Glossary_Apply {
             array_unshift($post_history, [
                 'post_id' => $post_id,
                 'title' => get_the_title($post_id) ?: ('#' . $post_id),
-                'term_id' => (string) ($batch['term_id'] ?? ''),
+                'term_id' => $batch_term_id,
                 'status' => 'done',
                 'batch_id' => $batch_id,
                 'applied_revision_id' => $applied_revision_id,
@@ -516,7 +528,7 @@ class Lisun_Manual_Glossary_Apply {
         $undo_index_key = '_lisun_manual_glossary_undo_index';
         $undo_index = get_post_meta($post_id, $undo_index_key, true);
         $undo_index = is_array($undo_index) ? $undo_index : [];
-        $undo_term_id = (string) ($batch['term_id'] ?? '');
+        $undo_term_id = $batch_term_id;
         if ($undo_term_id === '') $undo_term_id = '_unknown';
         if (!isset($undo_index[$undo_term_id]) || !is_array($undo_index[$undo_term_id])) {
             $undo_index[$undo_term_id] = [];
@@ -696,7 +708,11 @@ class Lisun_Manual_Glossary_Apply {
             // A batch created before per-job details existed can still be
             // identified from its candidate metadata. This also makes old
             // completed batches visible when queue rows were already pruned.
-            if (!$matched_application && ($candidate_match || $single_match)) {
+            // Only do that for legacy batches with no application rows at
+            // all: a batch that processed other articles must not fabricate
+            // an "已完成" record for every unprocessed candidate.
+            $has_application_rows = !empty($batch['applications']);
+            if (!$matched_application && !$has_application_rows && ($candidate_match || $single_match)) {
                 $records[] = [
                     'post_id' => $post_id,
                     'title' => get_the_title($post_id) ?: ('#' . $post_id),
@@ -775,7 +791,16 @@ class Lisun_Manual_Glossary_Apply {
                 $all[] = $record;
                 if ($term_id === '' || $record['term_id'] === $term_id) $term_matches[] = $record;
             }
-            $records = $term_matches ?: $all;
+            // 指定术语时不能把别的术语的应用记录当成本术语的历史。
+            // 只有全部记录都缺少 term_id（真正的旧数据）时才全量兜底。
+            $has_any_term_id = false;
+            foreach ($all as $rec) {
+                if ((string) ($rec['term_id'] ?? '') !== '') {
+                    $has_any_term_id = true;
+                    break;
+                }
+            }
+            $records = $term_matches ?: ($has_any_term_id ? [] : $all);
         }
 
         // Very old V2 glossary runs recorded their result on the source post
@@ -803,7 +828,14 @@ class Lisun_Manual_Glossary_Apply {
                 if (!empty($item['term_id']) && (string) $item['term_id'] === $term_id) return true;
                 return in_array($term_id, (array) ($item['changed_terms'] ?? []), true);
             }));
-            $records = $term_meta_records ?: $meta_records;
+            $meta_has_term_id = false;
+            foreach ($meta_records as $rec) {
+                if ((string) ($rec['term_id'] ?? '') !== '') {
+                    $meta_has_term_id = true;
+                    break;
+                }
+            }
+            $records = $term_meta_records ?: ($meta_has_term_id ? [] : $meta_records);
         }
         return array_slice($records, 0, max(1, min(100, (int) $limit)));
     }
@@ -1054,7 +1086,9 @@ class Lisun_Manual_Glossary_Apply {
     /** Return recent global and single-article application records for a term. */
     public static function history($term_id, $limit = 30) {
         global $wpdb;
-        $limit = max(1, min(100, (int) $limit));
+        // 单个术语的应用批次可能长期累积；上限过小会让较早的应用记录
+        // 掉出历史窗口，重新显示为“待应用”。这里放宽到 1000。
+        $limit = max(1, min(1000, (int) $limit));
         $term_id = (string) $term_id;
         $legacy_term_fallback = false;
         if ((string) $term_id === '') {
@@ -1077,7 +1111,7 @@ class Lisun_Manual_Glossary_Apply {
             $snapshot_rows = $wpdb->get_results($wpdb->prepare(
                 'SELECT batch_id, term_id, status, total_jobs, skipped_jobs, details_json, created_at, updated_at
                  FROM ' . self::table_name() . ' ORDER BY created_at DESC LIMIT %d',
-                max(200, $limit)
+                max(200, min(500, $limit))
             ), ARRAY_A);
             foreach ($snapshot_rows as $row) {
                 if (isset($exact_ids[(string) $row['batch_id']])) continue;
@@ -1494,7 +1528,7 @@ class Lisun_Manual_Glossary_Apply {
         // not answer “which of those occurrences were already applied?”.
         // Resolve that second question from successful per-article records and
         // the immutable term snapshot stored in each batch.
-        $history = self::history($term_id, 100);
+        $history = self::history($term_id, 1000);
         $state = self::classify_candidates($candidates, $term, $history);
         $term_revision = Lisun_Manual_Glossary::get_term_revision($term_id);
         if (self::has_manual_unlock($term_id, $term_revision)) {
@@ -1931,6 +1965,16 @@ class Lisun_Manual_Glossary_Apply {
                 $row = $list_cache['latest_by_snapshot'][$snapshot_key] ?? null;
             }
         }
+        // 列表缓存只扫最近 1000 条批次；老术语可能整体落在窗口外。
+        // 这里按 term_id 索引直查一次，避免“最近应用”被错误显示为空白。
+        if (!$row) {
+            global $wpdb;
+            $row = $wpdb->get_row($wpdb->prepare(
+                'SELECT batch_id, term_id, status, total_jobs, skipped_jobs, details_json, created_at, updated_at
+                 FROM ' . self::table_name() . ' WHERE term_id = %s ORDER BY created_at DESC LIMIT 1',
+                (string) $term_id
+            ), ARRAY_A);
+        }
         if ($row && !empty($row['batch_id'])
             && in_array((string) ($row['status'] ?? ''), ['queued', 'processing', 'running'], true)) {
             // Reconcile old false-failure batches before the glossary list
@@ -1995,7 +2039,7 @@ class Lisun_Manual_Glossary_Apply {
 
     /** 统计该术语所有批次累计去重后的文章数。 */
     public static function count_applied_posts($term_id) {
-        $history = self::history((string) $term_id, 100);
+        $history = self::history((string) $term_id, 1000);
         $posts = [];
         $seen = [];
         foreach ($history as $h) {
@@ -2023,8 +2067,47 @@ class Lisun_Manual_Glossary_Apply {
      * persisted batch-level undo markers without loading V2 revisions.
      */
     private static function list_current_applied_count($term_id, $latest_row = null) {
-        $cache = self::get_list_state_cache();
         $term_id = (string) $term_id;
+        global $wpdb;
+        // 按 term_id 索引直查该术语的全部批次，不依赖全局 1000 条缓存窗口，
+        // 否则累计应用数会随批次增长被截断（例如 18 篇只显示 7 篇）。
+        $rows = $wpdb->get_results($wpdb->prepare(
+            'SELECT details_json FROM ' . self::table_name() . ' WHERE term_id = %s ORDER BY created_at DESC',
+            $term_id
+        ), ARRAY_A);
+        if (!empty($rows)) {
+            $seen = [];
+            $count = 0;
+            foreach ((array) $rows as $row) {
+                $details = json_decode((string) ($row['details_json'] ?? ''), true);
+                if (!is_array($details)) continue;
+                $undone = is_array($details['undone_posts'] ?? null) ? $details['undone_posts'] : [];
+                foreach ((array) ($details['applications'] ?? []) as $app) {
+                    $pid = (int) ($app['post_id'] ?? 0);
+                    if ($pid <= 0 || isset($seen[$pid])) continue;
+                    $seen[$pid] = true;
+                    if (!empty($app['undone']) || !empty($undone[(string) $pid]['undone'])) continue;
+                    $status = (string) ($app['status'] ?? 'done');
+                    $pushed = $app['pushed'] ?? null;
+                    $audit = is_array($app['post_apply_audit'] ?? null) ? $app['post_apply_audit'] : [];
+                    $hard = !empty($audit['term_count_failure']);
+                    if (!$hard) {
+                        $expected = (int) ($audit['hit_count'] ?? 0);
+                        $visible = (int) ($audit['visible_applied_count'] ?? 0);
+                        $missing = (int) ($audit['visible_missing_count'] ?? $audit['unapplied_count'] ?? 0);
+                        if ($expected > 0 && $visible === 0 && $missing >= $expected) $hard = true;
+                    }
+                    // 与 classify_candidates 一致：done，或 failed 但已推送且有审计。
+                    $committed = (!$hard && $status === 'done')
+                        || (!$hard && $pushed === true && !empty($audit));
+                    if ($committed) $count++;
+                }
+            }
+            return $count;
+        }
+
+        // 极少见的旧数据（term_id 缺失/改名）才回退到快照缓存。
+        $cache = self::get_list_state_cache();
         $group = '';
         if (is_array($latest_row)) {
             $snapshot = self::batch_term_snapshot($latest_row);
@@ -2528,6 +2611,8 @@ class Lisun_Manual_Glossary_Apply {
 
     private static function insert_batch($batch_id, $preview, $total_jobs, $meta = []) {
         global $wpdb;
+        // term_id 必须显式按字符串写入：WordPress 的 $wpdb->field_types
+        // 把列名 term_id 默认当成 %d，会把这个插件里的 term_xxx 静默写成 0。
         $inserted = $wpdb->insert(self::table_name(), [
             'batch_id' => $batch_id,
             'term_id' => (string) $preview['term']['term_id'],
@@ -2548,7 +2633,7 @@ class Lisun_Manual_Glossary_Apply {
             'created_by' => get_current_user_id(),
             'created_at' => current_time('mysql'),
             'updated_at' => current_time('mysql'),
-        ]);
+        ], ['%s', '%s', '%d', '%s', '%d', '%d', '%s', '%d', '%s', '%s']);
         if (!$inserted) {
             return new WP_Error(
                 'glossary_batch_insert_failed',
