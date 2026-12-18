@@ -8,6 +8,8 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
+require_once __DIR__ . '/class-share-list.php';
+
 class Lisun_Manual_Customer {
 
     use Lisun_Manual_Nonce_Trait;
@@ -21,6 +23,7 @@ class Lisun_Manual_Customer {
         add_action('wp_ajax_lisun_delete_access_logs', [__CLASS__, 'ajax_delete_logs']);
         add_action('wp_ajax_lisun_get_manual_tags', [__CLASS__, 'ajax_get_manual_tags']);
         add_action('wp_ajax_lisun_search_customers', [__CLASS__, 'ajax_search_customers']);
+        add_action('wp_ajax_lisun_share_list', [__CLASS__, 'ajax_share_list']);
     }
 
     // ==================== 辅助方法 ====================
@@ -29,7 +32,16 @@ class Lisun_Manual_Customer {
      * 获取所有客户
      */
     public static function get_all() {
-        return get_option('lisun_customers', []);
+        $customers = get_option('lisun_customers', []);
+        // Persist the retained history before it can be rotated or cleared.
+        if (!get_option('lisun_share_visits_backfilled')) {
+            $updated = Lisun_Manual_Share_List::backfill($customers, get_option('lisun_access_logs', []));
+            if ($updated === $customers || update_option('lisun_customers', $updated)) {
+                update_option('lisun_share_visits_backfilled', 1, false);
+            }
+            $customers = $updated;
+        }
+        return $customers;
     }
 
     /**
@@ -254,9 +266,54 @@ class Lisun_Manual_Customer {
             wp_send_json_error(['message' => '权限不足。']);
         }
         self::check_nonce();
+        if (!in_array(self::get_user_customer_type(), ['both', 'pre_sale', 'after_sale'], true)) {
+            wp_send_json_error(['message' => '权限不足。']);
+        }
     }
 
     // ==================== AJAX 处理器 ====================
+
+    public static function ajax_share_list() {
+        self::check_permission();
+        $filters = [];
+        foreach (['panel', 'type', 'search', 'visited', 'user', 'model', 'title', 'from', 'to', 'page', 'size'] as $key) {
+            $input = $_POST[$key] ?? '';
+            if (!is_string($input) && !is_int($input)) wp_send_json_error(['message' => '筛选参数错误。']);
+            // Exact values originate in stored rows (including punctuation and HTML entities).
+            $value = wp_unslash((string) $input);
+            $filters[$key] = in_array($key, ['user', 'model', 'title'], true) ? $value : trim($value);
+        }
+        $panel = $filters['panel'];
+        if (!in_array($panel, ['accounts', 'logs'], true)) wp_send_json_error(['message' => '未知列表。']);
+        foreach (['from', 'to'] as $field) {
+            $date = $filters[$field];
+            if ($date !== '' && (!preg_match('/^(\d{4})-(\d{2})-(\d{2})$/D', $date, $parts)
+                || !checkdate((int) $parts[2], (int) $parts[3], (int) $parts[1]))) {
+                wp_send_json_error(['message' => '日期格式错误。']);
+            }
+        }
+        if ($filters['to'] !== '' && $filters['from'] > $filters['to']) wp_send_json_error(['message' => '开始日期不能晚于结束日期。']);
+        $size = (int) $filters['size'];
+        if (!in_array($size, [20, 50, 100], true)) $size = $panel === 'accounts' ? 20 : 50;
+        $scope = self::get_user_customer_type();
+        $options = [];
+        $rows = $panel === 'accounts'
+            ? Lisun_Manual_Share_List::accounts(self::get_all(), $scope, $filters)
+            : Lisun_Manual_Share_List::logs(self::get_all(), get_option('lisun_access_logs', []), $scope, $filters, $options);
+        $total = count($rows);
+        $page = max(1, min((int) $filters['page'], (int) ceil($total / $size)));
+        $slice = array_slice($rows, ($page - 1) * $size, $size, true);
+        ob_start();
+        if ($panel === 'accounts') {
+            $customers = $slice;
+            include dirname(__DIR__) . '/templates/admin/customer-rows.php';
+        } else {
+            $access_logs = $slice;
+            include dirname(__DIR__) . '/templates/admin/log-rows.php';
+        }
+        $html = ob_get_clean();
+        wp_send_json_success(compact('html', 'page', 'size', 'total') + $options);
+    }
 
     /**
      * AJAX: 添加客户
@@ -269,8 +326,8 @@ class Lisun_Manual_Customer {
         $product_models = $model_refs['slugs'];
         $doc_type       = sanitize_text_field($_POST['doc_type'] ?? '');
         $doc_number     = sanitize_text_field($_POST['doc_number'] ?? '');
-        $password       = sanitize_text_field($_POST['password'] ?? '');
-        $note           = sanitize_textarea_field($_POST['note'] ?? '');
+        $password       = is_string($_POST['password'] ?? null) ? wp_unslash($_POST['password']) : '';
+        $note           = sanitize_textarea_field(wp_unslash($_POST['note'] ?? ''));
 
         // 校验类型权限
         $user_type = self::get_user_customer_type();
@@ -321,7 +378,7 @@ class Lisun_Manual_Customer {
 
         $username = $doc_number;
 
-        if (empty($password)) {
+        if ($password === '') {
             $password = self::generate_password();
         }
 
@@ -332,6 +389,7 @@ class Lisun_Manual_Customer {
         }
 
         $customers[$username] = [
+            'share_id'       => wp_generate_uuid4(),
             'serial'         => self::get_next_serial(),
             'type'           => $type,
             'product_models' => $product_models,
@@ -342,6 +400,7 @@ class Lisun_Manual_Customer {
             'created'        => current_time('mysql'),
             'note'           => $note,
             'first_visit'    => null,
+            'last_visit'     => null,
             'visit_count'    => 0,
         ];
 
@@ -366,7 +425,8 @@ class Lisun_Manual_Customer {
         $product_models = $model_refs['slugs'];
         $doc_type       = sanitize_text_field($_POST['doc_type'] ?? '');
         $doc_number     = sanitize_text_field($_POST['doc_number'] ?? '');
-        $note           = sanitize_textarea_field($_POST['note'] ?? '');
+        $note           = sanitize_textarea_field(wp_unslash($_POST['note'] ?? ''));
+        $password       = is_string($_POST['password'] ?? null) ? wp_unslash($_POST['password']) : '';
 
         $new_username = !empty($doc_number) ? $doc_number : $old_username;
 
@@ -385,6 +445,15 @@ class Lisun_Manual_Customer {
         }
 
         $data = $customers[$old_username];
+        $scope = self::get_user_customer_type();
+        if (($type !== '' && !in_array($type, ['pre_sale', 'after_sale'], true))
+            || ($scope !== 'both' && (($data['type'] ?? '') !== $scope || ($type !== '' && $type !== $scope)))) {
+            wp_send_json_error(['message' => '无权修改该账号类型。']);
+        }
+        if ($old_username !== $new_username && empty($data['share_id'])) {
+            $data['legacy_username'] = $old_username;
+            $data['share_id'] = wp_generate_uuid4();
+        }
         if ($type) {
             $data['type'] = $type;
         }
@@ -394,6 +463,10 @@ class Lisun_Manual_Customer {
             $data['doc_type'] = $doc_type;
         }
         $data['note'] = $note;
+        if ($password !== '') {
+            $data['hash'] = password_hash($password, PASSWORD_DEFAULT);
+            $data['password_plain'] = $password;
+        }
 
         unset($customers[$old_username]);
         $customers[$new_username] = $data;
@@ -417,6 +490,8 @@ class Lisun_Manual_Customer {
             wp_send_json_error(['message' => '用户不存在。']);
         }
 
+        $scope = self::get_user_customer_type();
+        if ($scope !== 'both' && ($customers[$username]['type'] ?? '') !== $scope) wp_send_json_error(['message' => '权限不足。']);
         unset($customers[$username]);
         self::save_all($customers);
 
@@ -437,6 +512,8 @@ class Lisun_Manual_Customer {
             wp_send_json_error(['message' => '用户不存在。']);
         }
 
+        $scope = self::get_user_customer_type();
+        if ($scope !== 'both' && ($customers[$username]['type'] ?? '') !== $scope) wp_send_json_error(['message' => '权限不足。']);
         $new_password = self::generate_password();
         $customers[$username]['hash'] = password_hash($new_password, PASSWORD_DEFAULT);
         $customers[$username]['password_plain'] = $new_password;
@@ -482,7 +559,8 @@ class Lisun_Manual_Customer {
         $results = [];
 
         $line_num = 0;
-        while (($row = fgetcsv($handle)) !== false) {
+        $scope = self::get_user_customer_type();
+        while (($row = fgetcsv($handle, 0, ',', '"', '\\')) !== false) {
             $line_num++;
 
             $username       = trim($row[0] ?? ''); // doc_number = username
@@ -493,7 +571,7 @@ class Lisun_Manual_Customer {
             $note           = trim($row[5] ?? '');
 
             // 跳过头行
-            if ($line_num === 1 && (stripos($username, 'user') !== false || stripos($username, '用户名') !== false)) {
+            if ($line_num === 1 && in_array(strtolower($username), ['username', 'user', '用户名', 'doc_number', '单据号'], true)) {
                 continue;
             }
 
@@ -506,6 +584,10 @@ class Lisun_Manual_Customer {
                 $type = 'after_sale';
             }
 
+            if ($scope !== 'both' && ($type !== $scope || (isset($customers[$username]) && ($customers[$username]['type'] ?? '') !== $scope))) {
+                $skipped++;
+                continue;
+            }
             $product_models = [];
             if (!empty($models_raw)) {
                 $product_models = array_filter(array_map('trim', explode(';', $models_raw)));
@@ -520,6 +602,7 @@ class Lisun_Manual_Customer {
             $existing = $customers[$username] ?? [];
 
             $customers[$username] = [
+                'share_id'       => $is_new ? wp_generate_uuid4() : ($existing['share_id'] ?? ''),
                 'serial'         => $existing['serial'] ?? ($is_new ? self::get_next_serial() : ''),
                 'type'           => $type,
                 'product_models' => $model_refs['slugs'],
@@ -530,8 +613,9 @@ class Lisun_Manual_Customer {
                 'created'        => $existing['created'] ?? current_time('mysql'),
                 'note'           => $note,
                 'first_visit'    => $existing['first_visit'] ?? null,
+                'last_visit'     => $existing['last_visit'] ?? null,
                 'visit_count'    => $existing['visit_count'] ?? 0,
-            ];
+            ] + $existing;
 
             $results[] = [
                 'username' => $username,
@@ -557,6 +641,7 @@ class Lisun_Manual_Customer {
      */
     public static function ajax_delete_logs() {
         self::check_permission();
+        self::get_all(); // Preserve visit statistics before clearing retained logs.
         update_option('lisun_access_logs', []);
         wp_send_json_success();
     }
@@ -580,8 +665,10 @@ class Lisun_Manual_Customer {
 
         $customers = self::get_all();
         $filtered = [];
+        $scope = self::get_user_customer_type();
 
         foreach ($customers as $username => $data) {
+            if ($scope !== 'both' && ($data['type'] ?? '') !== $scope) continue;
             // 类型筛选
             if ($filter_type && ($data['type'] ?? '') !== $filter_type) {
                 continue;

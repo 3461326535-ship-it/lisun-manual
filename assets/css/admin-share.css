@@ -1,0 +1,54 @@
+#lisun-share [hidden] { display:none !important; }
+#lisun-share .nav-tab { cursor:pointer; padding:8px 18px; }
+#lisun-share .nav-tab-active { color:#135e96; border-top:3px solid #2271b1; padding-top:6px; }
+#lisun-share section { margin-top:16px; }
+#lisun-share .lisun-filter-bar, #lisun-share .share-pager { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+#lisun-share .lisun-filter-bar { margin-top:12px; padding:14px; }
+#lisun-share .lisun-filter-bar input[type=search] { width:250px; }
+#lisun-share .lisun-filter-bar select { max-width:210px; }
+#lisun-share .share-pager { justify-content:flex-end; margin:12px 0; color:#50575e; }
+#lisun-share .share-pager input { width:68px; text-align:center; }
+#lisun-share .wp-list-table > thead th { position:sticky; top:var(--wp-admin--admin-bar--height,32px); z-index:3; background:#f6f7f7; font-weight:600; box-shadow:0 1px #c3c4c7; }
+#lisun-share .wp-list-table > tbody > tr > td { vertical-align:middle; overflow-wrap:anywhere; }
+#lisun-share .wp-list-table > tbody > tr > td .button-small { margin:2px 0; }
+#lisun-customer-table > thead th:nth-child(2) { width:6%; }
+#lisun-customer-table > thead th:last-child { width:20%; }
+#lisun-log-table > thead th:nth-child(6) { width:28%; }
+#lisun-share .share-visits { font-weight:600; padding:4px 8px; color:#135e96; }
+#lisun-share .share-editing, #lisun-share .share-edit-row, #lisun-share #lisun-customer-form { background:#edf6ff; }
+#lisun-share #lisun-customer-form { margin:0 !important; scroll-margin-top:88px; border-left:3px solid #2271b1 !important; }
+#lisun-share .share-edit-row > td { padding:0; }
+#lisun-share .form-table td, #lisun-share .form-table th { padding:6px 10px; }
+#lisun-share .form-table th { width:130px; }
+#lisun-share .form-table tr { background:transparent; }
+#lisun-share [aria-busy=true] .wp-list-table { opacity:.55; pointer-events:none; }
+@media (max-width: 782px) {
+    #lisun-share .wp-list-table > thead { display:none; }
+    #lisun-share .wp-list-table > tbody > tr > td { display:block; width:auto; padding:5px 10px; }
+    #lisun-share .wp-list-table td[data-label]::before { content:attr(data-label); display:inline-block; min-width:6em; color:#50575e; }
+    #lisun-share .share-pager { justify-content:flex-start; }
+}
+.lisun-type-badge { display:inline-block; padding:2px 8px; border-radius:3px; font-size:11px; font-weight:600; }
+.lisun-type-pre { background:#e6f7ff; color:#1677ff; border:1px solid #91caff; }
+.lisun-type-after { background:#f6ffed; color:#52c41a; border:1px solid #b7eb8f; }
+.lisun-copy-text { cursor:pointer; border-bottom:1px dashed #999; }
+.lisun-copy-text:hover { color:#1677ff; border-color:#1677ff; }
+.lisun-password-text { cursor:pointer; font-family:monospace; font-size:13px; padding:2px 6px; border-radius:3px; border-bottom:1px dashed #999; transition:color 0.15s,background 0.15s; }
+.lisun-password-text:hover { color:#1677ff; border-color:#1677ff; background:#f0f6ff; }
+.lisun-filter-bar { background:#fff; border:1px solid #ddd; padding:10px; border-radius:4px; }
+.lisun-model-search { position:relative; }
+.lisun-model-search input { border:1px solid #8c8f94; border-radius:4px; padding:4px 8px; }
+.lisun-model-search input:focus { border-color:#2271b1; box-shadow:0 0 0 1px #2271b1; outline:none; }
+.lisun-model-dropdown {
+    position:absolute; top:100%; left:0; right:0; z-index:9999;
+    background:#fff; border:1px solid #c3c4c7; border-radius:0 0 4px 4px;
+    max-height:200px; overflow-y:auto; box-shadow:0 4px 8px rgba(0,0,0,.08);
+}
+.lisun-model-option { padding:6px 10px; cursor:pointer; font-size:13px; border-bottom:1px solid #f0f0f0; }
+.lisun-model-option:hover { background:#f0f6ff; color:#2271b1; }
+.lisun-model-noresult { padding:8px 10px; color:#999; font-size:13px; }
+.lisun-model-tags { margin-top:6px; display:flex; flex-wrap:wrap; gap:4px; }
+.lisun-model-chip { display:inline-flex; align-items:center; gap:4px; background:#e6f4ff; color:#1677ff; border:1px solid #91caff; border-radius:3px; padding:2px 8px; font-size:12px; }
+.lisun-model-remove { background:none; border:none; cursor:pointer; font-size:15px; line-height:1; color:#1677ff; padding:0; margin-left:2px; }
+.lisun-model-remove:hover { color:#cf1322; }
+.lisun-model-chip-inline { display:inline-block; background:#e6f4ff; color:#1677ff; border:1px solid #91caff; border-radius:3px; padding:0 5px; font-size:11px; margin:1px 0; }

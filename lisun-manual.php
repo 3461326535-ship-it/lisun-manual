@@ -540,6 +540,13 @@ function lisun_manual_admin_enqueue($hook) {
         LISUN_MANUAL_VERSION
     );
 
+    if (strpos($hook, 'lisun-manual-customers') !== false) {
+        wp_enqueue_style('lisun-manual-share', LISUN_MANUAL_URL . 'assets/css/admin-share.css',
+            ['lisun-manual-admin'], filemtime(LISUN_MANUAL_PATH . 'assets/css/admin-share.css'));
+        wp_enqueue_script('lisun-manual-share', LISUN_MANUAL_URL . 'assets/js/admin-share.js',
+            ['jquery'], filemtime(LISUN_MANUAL_PATH . 'assets/js/admin-share.js'), true);
+    }
+
     wp_enqueue_script(
         'lisun-manual-admin-import',
         LISUN_MANUAL_URL . 'assets/js/admin-import.js',
