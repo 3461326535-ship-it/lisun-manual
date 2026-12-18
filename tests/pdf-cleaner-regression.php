@@ -319,6 +319,13 @@ t_ok(strpos($f1, md5('42|zh|https://a.test|v' . Lisun_Manual_Pdf_Download::CACHE
 $GLOBALS['upload_basedir'] = $GLOBALS['test_root'] . '/site/wp-content/uploads';
 @mkdir($GLOBALS['upload_basedir'], 0777, true);
 $ref = new ReflectionClass(Lisun_Manual_Pdf_Download::class);
+if (PHP_VERSION_ID < 80100) {
+    // PHP 8.0 requires explicit access for private methods; 8.1+ makes them
+    // callable by default. The CI matrix still covers PHP 8.0.
+    foreach ($ref->getMethods() as $reflection_method) {
+        $reflection_method->setAccessible(true);
+    }
+}
 $m_cache_file = $ref->getMethod('cache_file_for');
 $cf1 = $m_cache_file->invoke(null, 42);
 $cf2 = $m_cache_file->invoke(null, 42);
