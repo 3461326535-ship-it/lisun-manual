@@ -320,6 +320,7 @@ $_POST = [
     'index' => '1',
     'zh' => '电压',
     'en' => 'potential difference',
+    'confirm_warnings' => '1',
     'note' => '',
     'category' => 'manual',
     'scope' => 'article',

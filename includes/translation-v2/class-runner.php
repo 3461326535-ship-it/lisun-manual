@@ -257,8 +257,15 @@ class Lisun_Manual_V2_Runner {
             // 误判成“仅格式变化”而跳过重译。
             // 2026-11-03：不能只比较 source_skeleton；先把历史 source_html 单元放回
             // 骨架，得到完整历史源文后再比较，否则单元内部的换图仍会被漏掉。
-            if (self::image_src_signature((string) $content)
-                !== self::image_src_signature($active_source_html)) {
+            $image_src_changed = self::image_src_signature((string) $content)
+                !== self::image_src_signature($active_source_html);
+            $non_image_attr_changed =
+                Lisun_Manual_V2_Unit_Extractor::semantic_attribute_signature((string) $content, ['img'])
+                !== Lisun_Manual_V2_Unit_Extractor::semantic_attribute_signature($active_source_html, ['img']);
+            // 只有“纯换图”（连同 img 自身的 src/alt/title 替换）才能走
+            // images_changed 的自动同步推送。若同时改了非 img 的 href/data-*，
+            // 先按语义属性变化处理，禁止只替换 img 后把旧链接标成 synced。
+            if ($image_src_changed && !$non_image_attr_changed) {
                 return [
                     'matches' => false,
                     'raw_matches' => false,
@@ -272,8 +279,9 @@ class Lisun_Manual_V2_Runner {
             // 仅比较可见文字会把“只改链接”误判成 format_only，导致术语应用
             // 继续沿用旧 href/alt。纯样式属性（class/style/id/width...）不参与
             // 这个签名，不会造成误判。
-            if (Lisun_Manual_V2_Unit_Extractor::semantic_attribute_signature((string) $content)
-                !== Lisun_Manual_V2_Unit_Extractor::semantic_attribute_signature($active_source_html)) {
+            if ($non_image_attr_changed
+                || Lisun_Manual_V2_Unit_Extractor::semantic_attribute_signature((string) $content)
+                    !== Lisun_Manual_V2_Unit_Extractor::semantic_attribute_signature($active_source_html)) {
                 return [
                     'matches' => false,
                     'raw_matches' => false,
@@ -850,7 +858,33 @@ class Lisun_Manual_V2_Runner {
         return (bool) preg_match('/[A-Za-z]{2,}/', $text);
     }
 
-    public static function translate_document($post_id, $content, $title, $force = false, $force_unit_keys = []) {
+    /**
+     * Resolve the glossary selection for one translation task.
+     *
+     * A queued task carries its own glossary_term_ids snapshot so a conflict
+     * retry keeps the exact one-shot selection. An explicitly empty array is
+     * meaningful (the user chose no terms) and must not fall back to defaults;
+     * only null means "no snapshot, read the normal post selection".
+     */
+    public static function resolve_document_terms($post_id, $glossary_term_ids = null) {
+        if (!Lisun_Manual_Glossary::is_enabled()) return [];
+        if ($glossary_term_ids === null) {
+            $terms = Lisun_Manual_Glossary::terms_for_post($post_id);
+        } else {
+            $enabled = array_fill_keys(array_map('strval', (array) $glossary_term_ids), true);
+            $terms = [];
+            foreach (Lisun_Manual_Glossary::get_all() as $term) {
+                $tid = (string) ($term['term_id'] ?? '');
+                if ($tid !== '' && isset($enabled[$tid])) $terms[] = $term;
+            }
+        }
+        // One normal attempt consumes the temporary "this run only" choice;
+        // retried queued attempts use their persisted term_ids instead.
+        Lisun_Manual_Glossary::clear_post_term_override($post_id);
+        return $terms;
+    }
+
+    public static function translate_document($post_id, $content, $title, $force = false, $force_unit_keys = [], $glossary_term_ids = null) {
         Lisun_Manual_V2_Schema::maybe_upgrade();
         self::progress($post_id, 'extracting', 8, '正在提取翻译单元…');
         $content_document = Lisun_Manual_V2_Unit_Extractor::extract(
@@ -879,12 +913,7 @@ class Lisun_Manual_V2_Runner {
                 . ' transport=' . (string) ($active['revision']['transport_version'] ?? 'legacy')
                 . ' action=full_retranslate');
         }
-        $current_terms = Lisun_Manual_Glossary::is_enabled() ? Lisun_Manual_Glossary::terms_for_post($post_id) : [];
-        if (Lisun_Manual_Glossary::is_enabled()) {
-            // “仅本次翻译使用”的临时选择已物化到 $current_terms，消费一次后清除，
-            // 下次翻译若无新的临时选择则回落到本篇默认配置。
-            Lisun_Manual_Glossary::clear_post_term_override($post_id);
-        }
+        $current_terms = self::resolve_document_terms($post_id, $glossary_term_ids);
         $units = array_merge($content_document['units'], [$title_unit]);
         self::progress($post_id, 'planning', 18, '已提取 ' . count($units) . ' 个翻译单元，正在分析可复用译文…', [
             'total_units' => count($units),

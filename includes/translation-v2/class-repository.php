@@ -52,6 +52,20 @@ class Lisun_Manual_V2_Repository {
         ];
     }
 
+    /**
+     * Cheap active-revision pointer check used just before publication.
+     * Loading the full snapshot would be wasteful while another worker may
+     * already have switched the pointer to a newer revision.
+     */
+    public static function get_active_revision_id($source_post_id) {
+        global $wpdb;
+        $documents = $wpdb->prefix . 'lisun_translation_documents';
+        return (int) $wpdb->get_var($wpdb->prepare(
+            "SELECT active_revision_id FROM {$documents} WHERE source_post_id = %d LIMIT 1",
+            (int) $source_post_id
+        ));
+    }
+
     /** Canonical source hash shared by the runner and the repository. */
     public static function source_hash($content, $title) {
         return hash('sha256', (string) $content . "\nTITLE\n" . (string) $title);

@@ -2390,7 +2390,17 @@ class Lisun_Manual_Import {
             }
         }
         $default = rtrim((string) $default, '/\\');
-        return $default === '' ? '' : $default . '/';
+        if ($default === '') return '';
+        // The shared parent directory may host several WordPress installs
+        // running as the same PHP user. Isolate each install *and* each site
+        // in a multisite so same-named/id documents can never overwrite one
+        // another. This includes explicit LISUN_MANUAL_PRIVATE_DIR overrides.
+        $install = defined('ABSPATH') && ABSPATH
+            ? str_replace('\\', '/', rtrim((string) ABSPATH, '/\\'))
+            : '';
+        $blog_id = function_exists('get_current_blog_id') ? (int) get_current_blog_id() : 1;
+        $site_key = substr(hash('sha256', $install . '|blog:' . $blog_id), 0, 16);
+        return $default . '/' . $site_key . '/';
     }
 
     /**

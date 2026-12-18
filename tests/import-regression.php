@@ -176,6 +176,7 @@ function run_parser_section() {
 // Section 2: class-import.php — private DOCX storage, import lock, failure handling
 // ---------------------------------------------------------------------------
 function run_import_section() {
+    function get_current_blog_id() { return (int) ($GLOBALS['t_blog_id'] ?? 1); }
     $root = t_workdir();
     define('ABSPATH', $root . '/site/');
     define('WP_CONTENT_DIR', $root . '/site/wp-content');
@@ -316,6 +317,11 @@ function run_import_section() {
         $private_dir = Lisun_Manual_Import::get_private_docx_dir();
         t_check(strpos($private_dir, '.lisun-manual-private/') !== false, 'default private dir should be .lisun-manual-private/');
         t_check(strpos($private_dir, $root . '/site/') !== 0, 'private dir must be outside the site web root');
+        $GLOBALS['t_blog_id'] = 2;
+        $other_blog_dir = Lisun_Manual_Import::get_private_docx_dir();
+        $GLOBALS['t_blog_id'] = 1;
+        t_check($private_dir !== $other_blog_dir && strpos($other_blog_dir, '.lisun-manual-private/') !== false,
+            'same install with different blog IDs gets separate private DOCX directories');
         t_check(strpos(LISUN_MANUAL_PATH, 'plugin/') !== false, 'test plugin path is temporary');
 
         // Legacy post 5 points at public backups/zh_5.docx.

@@ -466,6 +466,15 @@ v2t_test('compare: href / alt / title / data-* changes are not format_only', fun
     $result = Lisun_Manual_V2_Runner::compare_source_to_active_revision(1, $src_changed, $title, $active);
     v2t_check(empty($result['matches']) && $result['reason'] === 'images_changed', 'img src change keeps images_changed');
 
+    $image_and_href = str_replace(
+        ['https://a.example/x', 'https://img.example/1.png'],
+        ['https://b.example/y', 'https://img.example/2.png'],
+        $base
+    );
+    $result = Lisun_Manual_V2_Runner::compare_source_to_active_revision(1, $image_and_href, $title, $active);
+    v2t_check(empty($result['matches']) && $result['reason'] === 'attributes_changed',
+        'img src plus link href change must not take the images-only auto-sync path');
+
     $text_changed = str_replace('Second paragraph.', 'Second paragraph changed.', $base);
     $result = Lisun_Manual_V2_Runner::compare_source_to_active_revision(1, $text_changed, $title, $active);
     v2t_check(empty($result['matches']) && $result['reason'] === 'body_changed', 'text change still body_changed');
@@ -656,6 +665,39 @@ v2t_test('repository: stale worker cannot overwrite a newer committed revision',
     v2t_check(is_int($same) && $same > $rev3, 'same-source legacy retranslation is still allowed');
     $wpdb->posts = 'wp_posts';
     $GLOBALS['wpdb'] = null;
+});
+
+if (!class_exists('Lisun_Manual_Glossary')) {
+    class Lisun_Manual_Glossary {
+        public static $terms = [];
+        public static $default_terms = [];
+        public static $clear_calls = 0;
+        public static function is_enabled() { return true; }
+        public static function get_all() { return self::$terms; }
+        public static function terms_for_post($post_id) { return self::$default_terms; }
+        public static function clear_post_term_override($post_id) { self::$clear_calls++; }
+    }
+}
+
+v2t_test('glossary selection snapshot survives conflict retry and distinguishes empty from unspecified', function () {
+    Lisun_Manual_Glossary::$terms = [
+        ['term_id' => 't1', 'zh' => '电压', 'en' => 'Voltage'],
+        ['term_id' => 't2', 'zh' => '电流', 'en' => 'Current'],
+    ];
+    Lisun_Manual_Glossary::$default_terms = [Lisun_Manual_Glossary::$terms[0]];
+    Lisun_Manual_Glossary::$clear_calls = 0;
+
+    $from_default = Lisun_Manual_V2_Runner::resolve_document_terms(55, null);
+    v2t_same(['t1'], array_column($from_default, 'term_id'), 'null snapshot uses terms_for_post');
+    v2t_same(1, Lisun_Manual_Glossary::$clear_calls, 'normal attempt consumes the one-shot override');
+
+    // A retried job passes its persisted selection. An explicit empty snapshot
+    // must not fall back to the post's defaults (which could re-enable a term
+    // the user excluded for that run).
+    $explicit_empty = Lisun_Manual_V2_Runner::resolve_document_terms(55, []);
+    v2t_same([], $explicit_empty, 'explicit empty glossary snapshot stays empty');
+    $explicit = Lisun_Manual_V2_Runner::resolve_document_terms(55, ['t2', 'missing']);
+    v2t_same(['t2'], array_column($explicit, 'term_id'), 'persisted IDs filter to currently valid terms');
 });
 
 echo "\n";

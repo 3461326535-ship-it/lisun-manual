@@ -2681,7 +2681,7 @@ class Lisun_Manual_Translate {
      * @param int $post_id 中文 manual 页面 ID
      * @return array|WP_Error
      */
-    public static function translate_post($post_id) {
+    public static function translate_post($post_id, $glossary_term_ids = null) {
         $post = get_post($post_id);
         if (!$post || $post->post_type !== 'manual') {
             return new WP_Error('invalid_post', __('无效的说明书页面', 'lisun-manual'));
@@ -2702,7 +2702,7 @@ class Lisun_Manual_Translate {
         // V2 is deliberately routed before every V1 segmentation/anchor method.
         // Turning the setting off returns immediately to the untouched V1 path.
         if (self::translation_v2_enabled()) {
-            return self::translate_post_v2($post);
+            return self::translate_post_v2($post, $glossary_term_ids);
         }
 
         // DeepL 术语表必须在任何增量缓存或正文翻译前准备完成；失败时整篇停止，
@@ -3101,7 +3101,7 @@ class Lisun_Manual_Translate {
      * Translation V2 publication wrapper. The runner commits only a complete
      * unit revision; local/remote posts always receive marker-free public HTML.
      */
-    private static function translate_post_v2($post) {
+    private static function translate_post_v2($post, $glossary_term_ids = null) {
         $post_id = (int) $post->ID;
         $start_time = microtime(true);
         self::$progress_post_id = $post_id;
@@ -3117,7 +3117,9 @@ class Lisun_Manual_Translate {
             $post_id,
             (string) $post->post_content,
             (string) $post->post_title,
-            (bool) self::$force_retranslate
+            (bool) self::$force_retranslate,
+            [],
+            $glossary_term_ids
         );
         if (is_wp_error($result)) {
             $retry_codes = ['v2_source_changed', 'v2_revision_conflict', 'v2_source_conflict'];
@@ -3147,6 +3149,47 @@ class Lisun_Manual_Translate {
         return self::publish_v2_result($post, $result, false, $start_time);
     }
 
+    /**
+     * Re-check the source post and active V2 revision before a publication
+     * step. Translation and SEO calls can take minutes; the object passed in
+     * may already be stale by the time a local/remote write is about to run.
+     *
+     * @return true|WP_Error
+     */
+    private static function verify_v2_publication_snapshot($post_id, $result) {
+        $post_id = absint($post_id);
+        $planned_source_hash = (string) ($result['source_hash'] ?? '');
+        if ($post_id <= 0 || $planned_source_hash === '') return true;
+
+        clean_post_cache($post_id);
+        $fresh = get_post($post_id);
+        if (!$fresh) {
+            return new WP_Error('v2_source_missing', '中文源文已不存在，旧译文未发布');
+        }
+        $current_source_hash = Lisun_Manual_V2_Repository::source_hash(
+            (string) $fresh->post_content,
+            (string) $fresh->post_title
+        );
+        if (!hash_equals($planned_source_hash, $current_source_hash)) {
+            return new WP_Error(
+                'v2_source_changed',
+                '中文源文在翻译期间已变化，旧译文未发布，已安排重新翻译',
+                ['retry' => true]
+            );
+        }
+
+        $revision_id = absint($result['revision_id'] ?? 0);
+        if ($revision_id > 0
+            && (int) Lisun_Manual_V2_Repository::get_active_revision_id($post_id) !== $revision_id) {
+            return new WP_Error(
+                'v2_revision_conflict',
+                '当前译文版本已被另一任务更新，本次旧版本未发布，已安排重新翻译',
+                ['retry' => true]
+            );
+        }
+        return true;
+    }
+
     /** Save clean local content, keep a retry backup, then push the same content. */
     private static function publish_v2_result($post, $result, $is_glossary_apply = false, $start_time = null) {
         $post_id = (int) $post->ID;
@@ -3163,25 +3206,8 @@ class Lisun_Manual_Translate {
         }
         // 长 API 调用期间中文源文可能又被保存。发布前重新读数据库，
         // 不允许旧 worker 用旧内容 hash 的译文覆盖新 revision/远程。
-        $planned_source_hash = (string) ($result['source_hash'] ?? '');
-        if ($planned_source_hash !== '') {
-            clean_post_cache($post_id);
-            $fresh = get_post($post_id);
-            if (!$fresh) {
-                return new WP_Error('v2_source_missing', '中文源文已不存在，旧译文未发布');
-            }
-            $current_source_hash = Lisun_Manual_V2_Repository::source_hash(
-                (string) $fresh->post_content,
-                (string) $fresh->post_title
-            );
-            if (!hash_equals($planned_source_hash, $current_source_hash)) {
-                return new WP_Error(
-                    'v2_source_changed',
-                    '中文源文在翻译期间已变化，旧译文未发布，已安排重新翻译',
-                    ['retry' => true]
-                );
-            }
-        }
+        $snapshot_check = self::verify_v2_publication_snapshot($post_id, $result);
+        if (is_wp_error($snapshot_check)) return $snapshot_check;
 
         $backup = self::get_translation_backup($post_id);
         if ($is_glossary_apply) {
@@ -3194,6 +3220,10 @@ class Lisun_Manual_Translate {
             $en_seo = self::translate_seo_meta($post_id);
             if (is_wp_error($en_seo)) return $en_seo;
         }
+        // SEO 本身也是多个远程 LLM 请求。源文或当前 revision 可能在这段
+        // 时间内被另一个保存/翻译更新，必须在任何本地/远程写入前重查。
+        $snapshot_check = self::verify_v2_publication_snapshot($post_id, $result);
+        if (is_wp_error($snapshot_check)) return $snapshot_check;
         $tags = wp_get_post_terms($post_id, 'post_tag', ['fields' => 'names']);
         $slug = (string) $post->post_name;
 
@@ -3228,6 +3258,11 @@ class Lisun_Manual_Translate {
         }
         Lisun_Manual_V2_Repository::update_document_state($post_id, 'ready_to_push', $local_en_id, '');
 
+        // Final check before the remote write. The local draft/backup may have
+        // just been written, but an old result must never be pushed after a
+        // newer source/revision appeared.
+        $snapshot_check = self::verify_v2_publication_snapshot($post_id, $result);
+        if (is_wp_error($snapshot_check)) return $snapshot_check;
         self::update_translation_progress($post_id, 'pushing', 93, '译文已保存，正在推送到远程站…');
         $push = Lisun_Manual_Sync::push_translation($post_id, $title, $content, $slug, $en_seo);
         $duration = microtime(true) - $start_time;
@@ -3792,6 +3827,29 @@ class Lisun_Manual_Translate {
             self::$force_retranslate = true;
         }
 
+        $payload = json_decode((string) ($job->payload ?? ''), true);
+        $payload = is_array($payload) ? $payload : [];
+        $glossary_term_ids = null;
+        if (in_array((string) $job->action, ['translate', 'retranslate'], true)
+            && !array_key_exists('glossary_term_ids', $payload)
+            && class_exists('Lisun_Manual_Glossary')
+            && Lisun_Manual_Glossary::is_enabled()) {
+            // Snapshot the one-shot term selection into the queue row before
+            // the runner consumes its transient. Conflict retries reuse this
+            // exact list (including an explicit empty list).
+            $override = Lisun_Manual_Glossary::post_term_override($post_id);
+            if (is_array($override)) {
+                $payload['glossary_term_ids'] = array_values(array_map('strval', $override));
+                $wpdb->update($table, [
+                    'payload' => wp_json_encode($payload),
+                    'updated_at' => current_time('mysql'),
+                ], ['id' => $job->id]);
+            }
+        }
+        if (array_key_exists('glossary_term_ids', $payload) && is_array($payload['glossary_term_ids'])) {
+            $glossary_term_ids = array_values(array_map('strval', $payload['glossary_term_ids']));
+        }
+
         delete_transient("lisun_trans_result_{$post_id}");
         set_transient("lisun_trans_{$post_id}", [
             'step' => 'processing',
@@ -3813,8 +3871,6 @@ class Lisun_Manual_Translate {
                     ? $remote
                     : ['pushed' => true, 'remote_id' => (int) $remote, 'message' => '推送成功'];
             } elseif ($job->action === 'glossary_apply') {
-                $payload = json_decode((string) ($job->payload ?? ''), true);
-                $payload = is_array($payload) ? $payload : [];
                 $result = self::apply_glossary_term_to_post(
                     $post_id,
                     (string) ($payload['term_id'] ?? ''),
@@ -3823,7 +3879,7 @@ class Lisun_Manual_Translate {
                     (int) ($payload['term_revision'] ?? 0)
                 );
             } else {
-                $result = self::translate_post($post_id);
+                $result = self::translate_post($post_id, $glossary_term_ids);
             }
 
             // A successful DeepL response is not enough for a glossary apply:
