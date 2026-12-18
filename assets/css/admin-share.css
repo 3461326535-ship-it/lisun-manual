@@ -14,7 +14,14 @@
 #lisun-customer-table > thead th:nth-child(2) { width:6%; }
 #lisun-customer-table > thead th:last-child { width:20%; }
 #lisun-log-table > thead th:nth-child(6) { width:28%; }
-#lisun-share .share-visits { font-weight:600; padding:4px 8px; color:#135e96; }
+@media (min-width:783px) {
+    #lisun-customer-table > thead th:nth-child(9),
+    #lisun-customer-table > tbody > tr > td:nth-child(9) {
+        text-align:center;
+        font-variant-numeric:tabular-nums;
+    }
+}
+#lisun-share .share-visits { font:inherit; font-weight:600; padding:0; min-width:2em; text-align:center; color:#135e96; }
 #lisun-share .share-editing, #lisun-share .share-edit-row, #lisun-share #lisun-customer-form { background:#edf6ff; }
 #lisun-share #lisun-customer-form { margin:0 !important; scroll-margin-top:88px; border-left:3px solid #2271b1 !important; }
 #lisun-share .share-edit-row > td { padding:0; }

@@ -87,11 +87,21 @@ class Lisun_Manual_Customer {
     }
 
     /**
-     * 获取 post_tag 所有术语（供产品型号下拉选择，只读不可新建）
+     * 只提供直接关联已发布说明书的标签。post_tag 也用于普通文章，不能只看 count。
      */
     public static function get_manual_tags() {
+        global $wpdb;
+        $ids = $wpdb->get_col("SELECT DISTINCT tt.term_id
+            FROM {$wpdb->term_taxonomy} tt
+            INNER JOIN {$wpdb->term_relationships} tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+            INNER JOIN {$wpdb->posts} p ON p.ID = tr.object_id
+            WHERE tt.taxonomy = 'post_tag' AND p.post_type = 'manual' AND p.post_status = 'publish'");
+        // WordPress 对空 include 不做限制，必须提前返回。
+        if (!$ids) return [];
+
         $tags = get_terms([
             'taxonomy'   => 'post_tag',
+            'include'    => $ids,
             'hide_empty' => false,
             'orderby'    => 'name',
         ]);
