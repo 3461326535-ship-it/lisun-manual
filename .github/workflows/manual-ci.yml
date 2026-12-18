@@ -1,0 +1,61 @@
+name: Manual CI
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manual-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  php:
+    name: PHP ${{ matrix.php }} lint and regression
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.0', '8.2']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: curl, dom, fileinfo, gd, intl, mbstring, openssl, simplexml, xml, zip
+          coverage: none
+          ini-values: zend.assertions=1, assert.exception=1
+      - name: Lint tracked PHP outside vendor
+        shell: bash
+        run: |
+          set -euo pipefail
+          git ls-files -z -- '*.php' ':(exclude,glob)**/vendor/**' |
+            xargs -0 -r -n 1 -P 2 php -l
+      - name: Run standalone CLI tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tests=(tests/*.php)
+          if (( ${#tests[@]} == 0 )); then
+            echo "::error::No CLI tests found"
+            exit 1
+          fi
+          failed=0
+          for test_file in "${tests[@]}"; do
+            echo "::group::$test_file"
+            if ! timeout 120s php "$test_file"; then
+              echo "::error file=$test_file::CLI regression failed or timed out"
+              failed=$((failed + 1))
+            fi
+            echo "::endgroup::"
+          done
+          echo "PHP ${{ matrix.php }} — ${#tests[@]} scripts, $failed failed" >> "$GITHUB_STEP_SUMMARY"
+          exit "$((failed > 0))"
