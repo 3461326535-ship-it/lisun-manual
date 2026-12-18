@@ -213,6 +213,8 @@ class Lisun_Manual_Access_Control {
         }
 
         $customer = $customers[$data['username']];
+        // A renamed/deleted username may have been reissued to a different customer.
+        if (($customer['share_id'] ?? '') !== ($data['share_id'] ?? '')) return false;
         $customer['username'] = $data['username']; // 注入 username 以便后续使用
         return $customer;
     }
@@ -233,18 +235,22 @@ class Lisun_Manual_Access_Control {
         // IP 地理位置（带缓存，避免每次登录都调外部 API）
         $geo = self::geolocate_ip($ip);
 
+        $customers = Lisun_Manual_Customer::get_all();
+        if (!isset($customers[$username])) return;
+        $now = current_time('mysql');
         $logs = get_option('lisun_access_logs', []);
         $max = get_option('lisun_access_logs_max', 1000);
 
         array_unshift($logs, [
             'username'      => $username,
+            'share_id'      => $customers[$username]['share_id'] ?? '',
             'ip'            => $ip,
             'country'       => $geo['country'] ?? '',
             'city'          => $geo['city'] ?? '',
             'product_model' => $product_model,
             'post_id'       => $post_id,
             'post_title'    => get_the_title($post_id),
-            'time'          => current_time('mysql'),
+            'time'          => $now,
         ]);
 
         if (count($logs) > $max) {
@@ -253,15 +259,12 @@ class Lisun_Manual_Access_Control {
 
         update_option('lisun_access_logs', $logs);
 
-        // 更新客户初访日期 + 访问次数
-        $customers = get_option('lisun_customers', []);
-        if (isset($customers[$username])) {
-            if (empty($customers[$username]['first_visit'])) {
-                $customers[$username]['first_visit'] = current_time('mysql');
-            }
-            $customers[$username]['visit_count'] = ($customers[$username]['visit_count'] ?? 0) + 1;
-            update_option('lisun_customers', $customers);
+        if (empty($customers[$username]['first_visit'])) {
+            $customers[$username]['first_visit'] = $now;
         }
+        $customers[$username]['last_visit'] = $now;
+        $customers[$username]['visit_count'] = ($customers[$username]['visit_count'] ?? 0) + 1;
+        update_option('lisun_customers', $customers);
     }
 
     /**
@@ -277,6 +280,7 @@ class Lisun_Manual_Access_Control {
     public static function encrypt_auth_cookie($username) {
         $payload = [
             'username' => $username,
+            'share_id' => get_option('lisun_customers', [])[$username]['share_id'] ?? '',
             'time'     => time(),
             'ip'       => $_SERVER['REMOTE_ADDR'] ?? '',
         ];

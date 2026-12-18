@@ -302,12 +302,6 @@
     border-bottom: 1px solid #eee;
 }
 
-/* ========== 访问日志 ========== */
-.lisun-access-logs {
-    max-height: 400px;
-    overflow-y: auto;
-}
-
 /* ========== 表单表格居中 ========== */
 .form-table th {
     text-align: center !important;
