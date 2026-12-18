@@ -45,6 +45,7 @@ class Lisun_Manual_Translate {
     private static $last_llm_error = '';
     private static $last_llm_response = '';
     private static $queue_schema_checked = false;
+    private static $last_v2_comparison = null; // 最近一次 V2 源文比对结果（含 reason）
 
     /**
      * V2 的源文指纹包含标题和正文；不能只依赖旧版 content_hash。
@@ -88,6 +89,7 @@ class Lisun_Manual_Translate {
             (string) $post->post_content,
             (string) $post->post_title
         );
+        self::$last_v2_comparison = is_array($comparison) ? $comparison : null;
         if (!empty($comparison['matches'])) {
             self::debug_log('V2 source accepted as semantically equivalent post=' . (int) $post->ID
                 . ' reason=' . (string) ($comparison['reason'] ?? 'format_only')
@@ -100,6 +102,23 @@ class Lisun_Manual_Translate {
             . ' active_hash=' . $active_hash
             . ' current_hash=' . $current_hash);
         return false;
+    }
+
+    /**
+     * 是不是「有人在后台改完点保存」这种真实编辑请求。
+     *
+     * 保存即翻译/推送只在这种场景生效：批量编辑、自动保存、cron、导入脚本
+     * 都不该顺手打远程站或消耗翻译额度。
+     */
+    private static function is_user_edit_request($post_id) {
+        $post_id = (int) $post_id;
+        if ($post_id <= 0) return false;
+        if (defined('DOING_CRON') && DOING_CRON) return false;
+        if (function_exists('wp_doing_cron') && wp_doing_cron()) return false;
+        if (function_exists('wp_doing_ajax') && wp_doing_ajax()) return false;
+        if (!empty($_POST['bulk_edit']) || !empty($_REQUEST['bulk_edit'])) return false;
+        if (!is_user_logged_in()) return false;
+        return current_user_can('edit_post', $post_id);
     }
 
     /** 当前文章是否还有未完成的队列任务。 */
@@ -423,6 +442,9 @@ class Lisun_Manual_Translate {
         // 文章编辑页「翻译 & 推送」侧边栏 + 内联 JS
         add_action('add_meta_boxes', [__CLASS__, 'add_translate_metabox']);
         add_action('admin_footer', [__CLASS__, 'render_translate_metabox_js']);
+        add_action('admin_notices', [__CLASS__, 'render_global_translation_notices']);
+        add_action('admin_footer', [__CLASS__, 'render_global_translation_notice_js']);
+        add_action('wp_ajax_lisun_dismiss_translation_notice', [__CLASS__, 'ajax_dismiss_translation_notice']);
 
         // REST API 端点
         add_action('rest_api_init', function () {
@@ -579,6 +601,18 @@ class Lisun_Manual_Translate {
         // 跳过自动保存和修订版本
         if (defined('DOING_AUTOSAVE') && DOING_AUTOSAVE) return;
         if (wp_is_post_revision($post_id)) return;
+
+        // [修改时间：2026-11-04 15:31:00 +08:00] 保存成功后由服务端直接入持久化队列，页面关闭不影响任务。
+        if (isset($_POST['lisun_auto_translate_settings_present'])) {
+            $auto_mode = !empty($_POST['lisun_auto_translate_retranslate'])
+                ? 'retranslate'
+                : (!empty($_POST['lisun_auto_translate_incremental']) ? 'incremental' : '');
+            if (in_array($auto_mode, ['incremental', 'retranslate'], true)) {
+                update_post_meta($post_id, '_lisun_auto_translate_mode', $auto_mode);
+            } else {
+                delete_post_meta($post_id, '_lisun_auto_translate_mode');
+            }
+        }
         // 仅中文页面
         $lang = get_post_meta($post_id, '_lisun_manual_lang', true);
         if ($lang && $lang !== 'zh') return;
@@ -611,6 +645,50 @@ class Lisun_Manual_Translate {
             return;
         }
 
+        // 2026-11-17：只换了图，正文和标题一个字都没改。
+        // 这种情况不需要重新翻译（重译会让措辞漂移），但英文副本里的 <img>
+        // 必须立刻跟上当前中文源文，否则会一直显示旧图。这里只按顺序复制
+        // <img> 标记，零翻译请求，状态置为「已更新，待推送」。
+        $v2_reason = (string) (self::$last_v2_comparison['reason'] ?? '');
+        if ($v2_reason === 'images_changed' && class_exists('Lisun_Manual_Sync')) {
+            $media_sync = Lisun_Manual_Sync::sync_local_english_media($post_id, (string) $post->post_content);
+            $handled = !is_wp_error($media_sync)
+                && in_array((string) ($media_sync['reason'] ?? ''), ['images_synced', 'already_in_sync'], true);
+            if ($handled) {
+                update_post_meta($post_id, '_lisun_manual_content_hash', $current_hash);
+                $active_job = self::has_active_translation_job($post_id);
+                $outdated = !empty($media_sync['changed']) || $old_status === 'pending';
+                if ($outdated && !$active_job && !in_array($old_status, ['translated', 'push_failed'], true)) {
+                    update_post_meta($post_id, '_lisun_manual_sync_status', 'translated');
+                }
+                self::debug_log('images synced to EN copy without retranslation post=' . (int) $post_id
+                    . ' images=' . (int) ($media_sync['images'] ?? 0)
+                    . ' changed=' . (!empty($media_sync['changed']) ? 'yes' : 'no')
+                    . ' status=' . (string) get_post_meta($post_id, '_lisun_manual_sync_status', true));
+
+                // 保存即推送：换图是确定性改动，不需要翻译，同步完直接排一个纯推送任务。
+                if (!empty($media_sync['changed'])
+                    && !$active_job
+                    && self::is_user_edit_request($post_id)) {
+                    $push_job = self::enqueue_job($post_id, 'push');
+                    if ($push_job) {
+                        self::trigger_queue_worker($post_id);
+                        self::debug_log('auto push queued after image change post=' . (int) $post_id
+                            . ' job=' . (int) $push_job);
+                    } else {
+                        update_post_meta($post_id, '_lisun_manual_last_error', '换图后自动推送入队失败，请在翻译管理里手动重推');
+                        self::debug_log('auto push enqueue FAILED post=' . (int) $post_id);
+                    }
+                }
+                return;
+            }
+            // 图片数量对不上时无法按顺序定位，交回原有逻辑：标记待翻译，等人工处理。
+            self::debug_log('images sync skipped post=' . (int) $post_id
+                . ' reason=' . (is_wp_error($media_sync)
+                    ? $media_sync->get_error_code() . ': ' . $media_sync->get_error_message()
+                    : (string) ($media_sync['reason'] ?? 'unknown')));
+        }
+
         // 内容确实已变更 → 重置翻译状态
         if (in_array($old_status, ['synced', 'push_failed', 'failed', 'translated'], true)) {
             update_post_meta($post_id, '_lisun_manual_sync_status', 'pending');
@@ -630,6 +708,22 @@ class Lisun_Manual_Translate {
 
         // 保留旧备份用于增量翻译（内容变了但大部分段落可能没变）
         // 不清除备份；translate_post 会对比段 hash 只翻译变化的段
+
+        $auto_mode = (string) get_post_meta($post_id, '_lisun_auto_translate_mode', true);
+
+        if (in_array($auto_mode, ['incremental', 'retranslate'], true)) {
+            $job_id = $auto_mode === 'retranslate'
+                ? self::enqueue_retranslate_translation_job($post_id)
+                : self::enqueue_incremental_translation_job($post_id);
+            if ($job_id) {
+                self::trigger_queue_worker($post_id);
+                self::debug_log('auto translation queued post=' . (int) $post_id
+                    . ' mode=' . $auto_mode . ' job=' . (int) $job_id);
+            } else {
+                update_post_meta($post_id, '_lisun_manual_last_error', '自动翻译任务入队失败，请打开文章后手动重试');
+                self::debug_log('auto translation queue FAILED post=' . (int) $post_id . ' mode=' . $auto_mode);
+            }
+        }
     }
 
     // ==================== 文章编辑页「翻译 & 推送」Meta Box ====================
@@ -709,6 +803,12 @@ class Lisun_Manual_Translate {
             'pending'     => ['label' => __('待翻译', 'lisun-manual'), 'color' => '#999'],
         ];
         $st = $status_map[$status] ?? ['label' => __('待翻译', 'lisun-manual'), 'color' => '#999'];
+        $task_summary = self::task_result_summary($post->ID);
+        if ($task_summary['job_id']) {
+            $colors = ['success' => '#008a20', 'warning' => '#996800', 'error' => '#d63638', 'info' => '#2271b1'];
+            $st = ['label' => esc_html($task_summary['message']), 'color' => $colors[$task_summary['level']] ?? '#2271b1'];
+        }
+
         ?>
         <div id="lisun-mb-wrap" data-id="<?php echo (int) $post->ID; ?>">
             <p style="margin:2px 0 8px;">
@@ -717,14 +817,15 @@ class Lisun_Manual_Translate {
                     <span style="color:#d63638;font-weight:600;">🔒 <?php _e('已锁定', 'lisun-manual'); ?></span>
                 <?php endif; ?>
             </p>
-            <?php if ($last_error && in_array($status, ['failed', 'push_failed', 'synced', 'translated'], true)): ?>
+            <?php if (!$task_summary['job_id'] && $last_error && in_array($status, ['failed', 'push_failed', 'synced', 'translated'], true)): ?>
                 <p style="margin:2px 0 8px;padding:6px 8px;color:#8a2424;background:#fff1f1;border-left:3px solid #d63638;font-size:12px;line-height:1.45;">
                     <strong><?php echo in_array($status, ['synced', 'translated'], true) ? '本次翻译失败，已保留上次译文：' : '失败原因：'; ?></strong><?php echo esc_html($last_error); ?>
                 </p>
             <?php endif; ?>
+            <?php if (!empty($task_summary['time'])): ?><p style="font-size:12px;color:#777;">本次任务：<?php echo esc_html($task_summary['time']); ?></p><?php endif; ?>
             <?php if ($glossary_warning): ?>
                 <div style="margin:6px 0 8px;padding:7px 9px;color:#754b12;background:#fff8e5;border-left:3px solid #dba617;font-size:12px;line-height:1.45;">
-                    <strong>⚠ 术语应用已完成：</strong><?php echo esc_html((string) ($glossary_warning['message'] ?? '有术语数量或锚点提示，请人工核对。')); ?>
+                    <strong>⚠ 术语检查待核对：</strong><?php echo esc_html((string) ($glossary_warning['message'] ?? '有术语数量或锚点提示，请人工核对。')); ?>
                     <?php if (!empty($glossary_warning['expected'])): ?>
                         <span>可见译文 <?php echo (int) ($glossary_warning['visible'] ?? 0); ?>/<?php echo (int) $glossary_warning['expected']; ?>，稳定锚点 <?php echo (int) ($glossary_warning['stable_anchor'] ?? 0); ?>/<?php echo (int) $glossary_warning['expected']; ?>。</span>
                     <?php endif; ?>
@@ -752,8 +853,14 @@ class Lisun_Manual_Translate {
                 <p style="font-size:12px;color:#999;margin:2px 0 8px;"><?php _e('远程 ID', 'lisun-manual'); ?>: <code><?php echo (int) $remote_id; ?></code></p>
             <?php endif; ?>
             <?php if ($last_sync): ?>
-                <p style="font-size:12px;color:#999;margin:2px 0 8px;"><?php _e('上次同步', 'lisun-manual'); ?>: <?php echo esc_html($last_sync); ?></p>
+                <p style="font-size:12px;color:#999;margin:2px 0 8px;"><?php _e('上次推送', 'lisun-manual'); ?>: <?php echo esc_html($last_sync); ?></p>
             <?php endif; ?>
+            <p style="margin:8px 0 6px;font-size:12px;line-height:1.4;">
+                <input type="hidden" name="lisun_auto_translate_settings_present" value="1">
+                <label style="display:block;margin-bottom:4px;"><input type="checkbox" name="lisun_auto_translate_incremental" value="1" <?php checked(get_post_meta($post->ID, '_lisun_auto_translate_mode', true), 'incremental'); ?>> 保存后自动增量翻译并推送</label>
+                <label style="display:block;"><input type="checkbox" name="lisun_auto_translate_retranslate" value="1" <?php checked(get_post_meta($post->ID, '_lisun_auto_translate_mode', true), 'retranslate'); ?>> 保存后自动全量重译并推送</label>
+                <span style="display:block;color:#777;margin-top:3px;">保存成功后任务进入后台队列，关闭页面不影响执行。</span>
+            </p>
 
             <p>
                 <button type="button" class="button button-primary button-small lisun-mb-translate" <?php echo $locked ? 'disabled' : ''; ?>>
@@ -811,6 +918,11 @@ class Lisun_Manual_Translate {
             }
             function setProgress(msg) { $('#lisun-mb-progress').text(msg); }
 
+            // [修改时间：2026-11-04 15:31:00 +08:00] 两种自动翻译模式互斥，避免一次保存同时排入增量和全量任务。
+            $('input[name="lisun_auto_translate_incremental"], input[name="lisun_auto_translate_retranslate"]').on('change', function () {
+                if (this.checked) $(this).closest('p').find('input[type="checkbox"]').not(this).prop('checked', false);
+            });
+
             function pollDone() {
                 var timer = setInterval(function () {
                     $.ajax({
@@ -821,7 +933,7 @@ class Lisun_Manual_Translate {
                         if (!p || !p.active) { clearInterval(timer); return; }
                         if (p.step === 'done') {
                             clearInterval(timer);
-                            var doneMsg = '✓ 完成';
+                            var doneMsg = p.task_summary ? p.task_summary.message : '任务处理结束，正在核对最终结果…';
                             if (p.result) {
                                 var cost = (p.result.chars && p.result.chars > 0)
                                     ? ('，' + p.result.chars + ' 字符')
@@ -832,7 +944,7 @@ class Lisun_Manual_Translate {
                             setTimeout(function () { location.reload(); }, 1500);
                         } else if (p.step === 'error') {
                             clearInterval(timer);
-                            setProgress('✗ ' + (p.error || p.msg || '失败'));
+                            setProgress(p.task_summary ? p.task_summary.message : ('✗ ' + (p.error || p.msg || '失败')));
                         } else {
                             setProgress('⏳ ' + (p.msg || p.step || '翻译中...'));
                         }
@@ -877,6 +989,117 @@ class Lisun_Manual_Translate {
                     if (res.success) { setProgress(res.data.locked ? '🔒 已锁定' : '🔓 已解锁'); setTimeout(function () { location.reload(); }, 800); }
                     else { $btn.prop('disabled', false); setProgress('✗ ' + (res.data.message || '')); }
                 }).fail(function () { $btn.prop('disabled', false); setProgress('✗ 请求失败'); });
+            });
+        });
+        </script>
+        <?php
+    }
+
+    /**
+     * 在任意 WordPress 后台页面提示最近完成或失败的后台翻译任务。
+     * [修改时间：2026-11-04 15:31:00 +08:00] 页面关闭后仍可在下次打开后台时看到结果。
+     */
+    /** Shared presentation of translation, publication and glossary verification. */
+    public static function task_result_summary($post_id, $job = null) {
+        global $wpdb;
+        if (!$job) {
+            $table = $wpdb->prefix . 'lisun_translate_queue';
+            $job = $wpdb->get_row($wpdb->prepare("SELECT * FROM {$table} WHERE post_id = %d ORDER BY id DESC LIMIT 1", (int) $post_id));
+        }
+        $result = $job ? json_decode((string) ($job->result_json ?? ''), true) : [];
+        $result = is_array($result) ? $result : [];
+        $state = $job ? (string) $job->status : '';
+        $time = $job ? (string) $job->updated_at : '';
+        $error = $job ? (string) ($job->error_msg ?? '') : '';
+        $audit = (array) ($result['post_apply_audit'] ?? []);
+        $missing = (int) ($audit['visible_missing_count'] ?? $audit['unapplied_count'] ?? 0);
+        $expected = (int) ($audit['hit_count'] ?? 0);
+        $visible = (int) ($audit['visible_applied_count'] ?? 0);
+        $incomplete = ($expected > 0 && $visible === 0 && $missing >= $expected)
+            || (($result['code'] ?? '') === 'glossary_apply_incomplete');
+        $anomalies = (array) ($result['term_anomalies'] ?? []);
+        if ($state === 'done' && !array_key_exists('term_anomalies', $result)) {
+            $anomalies = (array) get_post_meta($post_id, '_lisun_manual_v2_term_anomalies', true);
+        }
+        foreach ($anomalies as $anomaly) {
+            foreach ((array) ($anomaly['checks'] ?? []) as $check) {
+                if ((int) ($check['expected_count'] ?? 0) > 0 && (int) ($check['actual_count'] ?? 0) === 0) $incomplete = true;
+            }
+        }
+        $pushed = array_key_exists('pushed', $result) ? !empty($result['pushed'])
+            : ($state === 'done' && empty($result['local_only']) && empty($result['push_msg']));
+        $level = 'info';
+        $message = '尚无任务结果';
+        if (in_array($state, ['pending', 'queued', 'processing', 'running'], true)) {
+            $message = in_array($state, ['pending', 'queued'], true) ? '任务已排队，等待处理。' : '任务正在处理，请等待本次结果。';
+        } elseif ($incomplete && $pushed) {
+            $level = 'warning';
+            $message = '译文已推送，但术语应用未完成：目标译法尚未全部落实，请查看术语面板处理。';
+        } elseif ($state === 'failed') {
+            $level = 'error';
+            $message = !empty($result['local_updated']) ? '翻译已完成，推送失败。英文站仍显示上次内容。' : '本次任务失败，未完成全部处理。';
+            if ($error !== '') $message .= ' 原因：' . $error;
+        } elseif ($state === 'done') {
+            $level = ($anomalies || $missing > 0 || !empty($result['warning_only'])) ? 'warning' : 'success';
+            $message = $level === 'warning'
+                ? '译文已推送，但术语检查有待核对项' . ($anomalies ? '（' . count($anomalies) . ' 个段落）' : '') . '，请查看下方明细或术语面板。'
+                : '翻译并推送完成，术语检查通过。';
+        }
+        return ['level' => $level, 'message' => $message, 'time' => $time, 'job_id' => $job ? (int) $job->id : 0];
+    }
+
+    public static function render_global_translation_notices() {
+        if (!current_user_can('edit_posts')) return;
+        global $wpdb;
+        $dismissed = get_user_meta(get_current_user_id(), '_lisun_translation_notice_dismissed', true);
+        $dismissed = is_array($dismissed) ? array_fill_keys(array_map('strval', $dismissed), true) : [];
+        $table = $wpdb->prefix . 'lisun_translate_queue';
+        $rows = $wpdb->get_results("SELECT id, post_id, action, status, error_msg, result_json, updated_at
+            FROM `{$table}` WHERE status IN ('done', 'failed')
+            AND updated_at >= DATE_SUB(NOW(), INTERVAL 24 HOUR)
+            AND id IN (SELECT MAX(id) FROM {$table} GROUP BY post_id)
+            ORDER BY id DESC LIMIT 5");
+        if (empty($rows)) return;
+        foreach ($rows as $row) {
+            if (isset($dismissed[(string) $row->id])) continue;
+            $post = get_post((int) $row->post_id);
+            if (!$post) continue;
+            $url = get_edit_post_link($post->ID);
+            $summary = self::task_result_summary($post->ID, $row);
+            $is_failed = $summary['level'] === 'error';
+            $class = 'notice-' . $summary['level'];
+            $message = '[' . $summary['time'] . '] ' . $summary['message'];
+            echo '<div class="notice lisun-translation-notice ' . esc_attr($class) . ' is-dismissible" data-job-id="' . (int) $row->id . '"><p><strong>说明书 #' . (int) $post->ID . '</strong>：'
+                . esc_html($message) . ' <a href="' . esc_url($url) . '">' . ($is_failed ? '打开文章重试' : '查看文章') . '</a></p><button type="button" class="notice-dismiss" aria-label="关闭通知"></button></div>';
+        }
+    }
+
+    /** [修改时间：2026-11-04 15:35:00 +08:00] 持久化后台用户已关闭的翻译任务通知。 */
+    public static function ajax_dismiss_translation_notice() {
+        if (!current_user_can('edit_posts')) wp_send_json_error(['message' => '无权限'], 403);
+        check_ajax_referer('lisun_translation_notice', '_nonce');
+        $job_id = absint($_POST['job_id'] ?? 0);
+        if (!$job_id) wp_send_json_error(['message' => '缺少任务 ID']);
+        $dismissed = get_user_meta(get_current_user_id(), '_lisun_translation_notice_dismissed', true);
+        $dismissed = is_array($dismissed) ? array_values(array_unique(array_map('intval', $dismissed))) : [];
+        array_unshift($dismissed, $job_id);
+        update_user_meta(get_current_user_id(), '_lisun_translation_notice_dismissed', array_slice($dismissed, 0, 100));
+        wp_send_json_success();
+    }
+
+    /** [修改时间：2026-11-04 15:35:00 +08:00] 关闭通知后写入当前后台用户的已读记录。 */
+    public static function render_global_translation_notice_js() {
+        if (!current_user_can('edit_posts')) return;
+        ?>
+        <script>
+        jQuery(function($) {
+            // [修改时间：2026-11-04 15:38:00 +08:00] 先立即隐藏，再异步保存已读状态，不依赖 WP core dismiss 脚本。
+            $(document).on('click', '.lisun-translation-notice .notice-dismiss', function(e) {
+                e.preventDefault();
+                var $notice = $(this).closest('.lisun-translation-notice');
+                var id = $notice.data('job-id');
+                $notice.stop(true, true).fadeOut(120, function() { $(this).remove(); });
+                $.post(ajaxurl, {action:'lisun_dismiss_translation_notice', job_id:id, _nonce:'<?php echo esc_js(wp_create_nonce('lisun_translation_notice')); ?>'});
             });
         });
         </script>
@@ -1956,6 +2179,9 @@ class Lisun_Manual_Translate {
                     'local_updated' => true,
                     'updated' => (int) ($result['updated'] ?? 0),
                     'requests' => (int) ($result['requests'] ?? 0),
+                    // Keep the committed revision so this local-only apply can
+                    // still be undone after the remote push error.
+                    'revision_id' => (int) ($publication['revision_id'] ?? 0),
                 ]
             );
         }
@@ -2982,6 +3208,10 @@ class Lisun_Manual_Translate {
                 'v2' => true,
                 'local_updated' => true,
                 'pushed' => false,
+                // The revision was already committed before the remote push
+                // ran, so it has to travel back with the failure: without it
+                // the application cannot be undone to a known revision.
+                'revision_id' => (int) ($result['revision_id'] ?? 0),
                 'push_msg' => $push->get_error_message(),
                 'translated_units' => (int) ($result['translated_units'] ?? 0),
                 'reused_units' => (int) ($result['reused_units'] ?? 0),
@@ -3224,6 +3454,18 @@ class Lisun_Manual_Translate {
             $post_id
         ));
         if ($existing) {
+            // 全量重译必须覆盖尚未开始的旧增量任务；否则前端虽请求
+            // retranslate，worker 仍会执行旧的 translate action。
+            if ($action === 'retranslate') {
+                $existing_row = $wpdb->get_row($wpdb->prepare(
+                    "SELECT id, action, status FROM `{$table}` WHERE id = %d LIMIT 1",
+                    (int) $existing
+                ));
+                if ($existing_row && $existing_row->status === 'pending') {
+                    $wpdb->update($table, ['action' => 'retranslate', 'updated_at' => current_time('mysql')], ['id' => (int) $existing]);
+                    self::debug_log("queue upgraded post={$post_id} job={$existing} action=retranslate");
+                }
+            }
             self::debug_log("queue enqueue skipped post={$post_id} action={$action} existing_job={$existing}");
             return (int) $existing;
         }
@@ -3311,6 +3553,24 @@ class Lisun_Manual_Translate {
         set_transient("lisun_trans_{$post_id}", [
             'step' => 'queued', 'stage' => 'queued', 'progress' => 2,
             'msg' => '已进入增量翻译队列，等待开始…', 'time' => time(),
+        ], 3600);
+        return (int) $job_id;
+    }
+
+    /**
+     * 保存后自动全量重译使用的持久化入队入口。
+     * [修改时间：2026-11-04 15:31:00 +08:00] 与增量队列共用幂等、锁定和 Worker 机制。
+     */
+    public static function enqueue_retranslate_translation_job($post_id) {
+        $post_id = absint($post_id);
+        if (!$post_id || self::is_en_locked($post_id)) return 0;
+        $post = get_post($post_id);
+        if (!$post || $post->post_type !== 'manual') return 0;
+        $job_id = self::enqueue_job($post_id, 'retranslate');
+        if (!$job_id) return 0;
+        set_transient("lisun_trans_{$post_id}", [
+            'step' => 'queued', 'stage' => 'queued', 'progress' => 2,
+            'msg' => '已进入全量重译队列，等待开始…', 'time' => time(),
         ], 3600);
         return (int) $job_id;
     }
@@ -3456,6 +3716,28 @@ class Lisun_Manual_Translate {
             return ['job_id' => $job->id, 'post_id' => $post_id, 'status' => 'skipped'];
         }
 
+        // 任务类型白名单。action=push 的纯推送任务已随「保存即推送」一起下线，
+        // 但历史记录可能还留在队列里：不拦的话它会落到下面的 else 分支被当成
+        // 一次完整翻译执行——静默消耗翻译额度、改写已有译文，失败时还会把本来
+        // 已经 synced 的页面标成失败。这里按无效任务归档，不碰页面状态。
+        if (!in_array((string) $job->action, ['translate', 'retranslate', 'glossary_apply'], true)) {
+            $wpdb->update($table, [
+                'status'      => 'done',
+                'error_msg'   => 'unsupported action, skipped',
+                'result_json' => wp_json_encode([
+                    'skipped' => true,
+                    'reason'  => 'unsupported action',
+                    'action'  => (string) $job->action,
+                ]),
+                'updated_at'  => current_time('mysql'),
+            ], ['id' => $job->id]);
+            self::debug_log('worker job SKIP reason=unsupported_action job=' . intval($job->id)
+                . ' action=' . (string) $job->action);
+            self::release_worker_slot();
+            self::$current_job_id = 0;
+            return ['job_id' => $job->id, 'post_id' => $post_id, 'status' => 'skipped'];
+        }
+
         // 每个任务先重置重译标志，避免 worker-loop 连续处理多篇时标志串到下一篇
         self::$force_retranslate = false;
 
@@ -3480,7 +3762,14 @@ class Lisun_Manual_Translate {
         @ignore_user_abort(true);
 
         try {
-            if ($job->action === 'glossary_apply') {
+            if ($job->action === 'push') {
+                // 2026-11-17 保存后自动推送：只把已有的本地英文副本发到远程站，
+                // 不碰翻译。图片由 push_translation 在请求边界按当前源文覆盖。
+                $remote = Lisun_Manual_Sync::push_existing_translation($post_id);
+                $result = is_wp_error($remote)
+                    ? $remote
+                    : ['pushed' => true, 'remote_id' => (int) $remote, 'message' => '推送成功'];
+            } elseif ($job->action === 'glossary_apply') {
                 $payload = json_decode((string) ($job->payload ?? ''), true);
                 $payload = is_array($payload) ? $payload : [];
                 $result = self::apply_glossary_term_to_post(
@@ -3637,6 +3926,10 @@ class Lisun_Manual_Translate {
                     (string) ($error_data['code'] ?? ''),
                     $display_error
                 );
+                // 纯推送任务的失败就是推送失败，不能让页面停在「已更新，待推送」。
+                if ($job->action === 'push' && $page_status !== 'failed') {
+                    $page_status = 'push_failed';
+                }
                 update_post_meta($post_id, '_lisun_manual_sync_status', $page_status);
                 if ($page_status === 'synced' && class_exists('Lisun_Manual_V2_Repository')) {
                     Lisun_Manual_V2_Repository::update_document_state($post_id, 'synced', null, '');
@@ -4418,6 +4711,7 @@ class Lisun_Manual_Translate {
             }
         }
 
+        if (in_array($progress['step'], ['done', 'error'], true)) $response['task_summary'] = self::task_result_summary($post_id);
         return new WP_REST_Response($response, 200);
     }
 
