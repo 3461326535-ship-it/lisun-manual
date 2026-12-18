@@ -137,7 +137,7 @@ class Lisun_Manual_V2_Repository {
                         'case_context' => (string) ($occurrence['case_context'] ?? 'body'),
                         'translated_text' => (string) ($occurrence['translated_text'] ?? ''),
                         'status' => 'active',
-                    ]);
+                    ], ['%s', '%d', '%d', '%s', '%d', '%s', '%d', '%s', '%s', '%s']);
                     if ($ok === false) throw new RuntimeException($wpdb->last_error ?: 'occurrence insert failed');
                 }
             }
