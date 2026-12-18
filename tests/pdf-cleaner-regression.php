@@ -319,14 +319,14 @@ t_ok(strpos($f1, md5('42|zh|https://a.test|v' . Lisun_Manual_Pdf_Download::CACHE
 $GLOBALS['upload_basedir'] = $GLOBALS['test_root'] . '/site/wp-content/uploads';
 @mkdir($GLOBALS['upload_basedir'], 0777, true);
 $ref = new ReflectionClass(Lisun_Manual_Pdf_Download::class);
-if (PHP_VERSION_ID < 80100) {
-    // PHP 8.0 requires explicit access for private methods; 8.1+ makes them
-    // callable by default. The CI matrix still covers PHP 8.0.
-    foreach ($ref->getMethods() as $reflection_method) {
-        $reflection_method->setAccessible(true);
-    }
-}
-$m_cache_file = $ref->getMethod('cache_file_for');
+$private_method = function ($name) use ($ref) {
+    $m = $ref->getMethod($name);
+    // PHP 8.0 requires explicit access on each returned method object;
+    // 8.1+ makes private methods callable by default.
+    if (PHP_VERSION_ID < 80100) $m->setAccessible(true);
+    return $m;
+};
+$m_cache_file = $private_method('cache_file_for');
 $cf1 = $m_cache_file->invoke(null, 42);
 $cf2 = $m_cache_file->invoke(null, 42);
 t_eq($cf1, $cf2, 'PDF: cache_file_for() is stable across calls');
@@ -348,10 +348,10 @@ t_ok(!Lisun_Manual_Pdf_Download::is_valid_pdf_file($tiny_pdf), 'PDF: too small P
 t_ok(!Lisun_Manual_Pdf_Download::is_valid_pdf_file($GLOBALS['test_root'] . '/missing.pdf'), 'PDF: missing file rejected');
 
 // Token lifecycle via reflection: issue -> valid -> renew after expiry -> one-time delete.
-$m_issue = $ref->getMethod('issue_token');
-$m_renew = $ref->getMethod('renew_token');
-$m_delete = $ref->getMethod('delete_token');
-$m_valid = $ref->getMethod('token_valid');
+$m_issue = $private_method('issue_token');
+$m_renew = $private_method('renew_token');
+$m_delete = $private_method('delete_token');
+$m_valid = $private_method('token_valid');
 
 $token = $m_issue->invoke(null, 77);
 $tkey = 'lisun_pdf_t_' . md5($token);
@@ -381,7 +381,7 @@ Lisun_Manual_Pdf_Download::maybe_render_page();
 $rkey = 'lisun_pdf_r_' . md5($token2);
 t_ok(isset($GLOBALS['transients'][$rkey]), 'PDF: valid local render request sets authorization flag');
 t_eq($GLOBALS['transients'][$rkey]['value']['pid'], 88, 'PDF: render flag binds post id');
-$m_consume = $ref->getMethod('consume_render_authorization');
+$m_consume = $private_method('consume_render_authorization');
 t_ok($m_consume->invoke(null, $token2, 88) === true, 'PDF: generate-side check consumes authorized render flag');
 t_ok(!isset($GLOBALS['transients'][$rkey]), 'PDF: render flag is one-time (consumed)');
 t_ok($m_consume->invoke(null, $token2, 88) === false, 'PDF: second consume (e.g. 401 login page render) is rejected');
