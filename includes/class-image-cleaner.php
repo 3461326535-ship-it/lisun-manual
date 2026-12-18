@@ -53,6 +53,7 @@ class Lisun_Manual_Image_Cleaner {
             set_transient('lisun_img_scan_refs', [
                 'referenced'  => self::get_all_referenced_attachment_ids(),
                 'map_ids'     => self::get_map_attachment_ids(),
+                'attached'    => self::get_attached_attachment_ids(),
             ], 300);
         } else {
             $all_ids = get_transient('lisun_img_scan_ids');
@@ -62,10 +63,13 @@ class Lisun_Manual_Image_Cleaner {
             }
         }
 
-        $refs = get_transient('lisun_img_scan_refs') ?: ['referenced' => [], 'map_ids' => []];
-        $referenced_ids = $refs['referenced'];
-        $map_attachment_ids = $refs['map_ids'];
-        $all_referenced = array_unique(array_merge($referenced_ids, $map_attachment_ids));
+        $refs = get_transient('lisun_img_scan_refs') ?: [];
+        $referenced_ids = isset($refs['referenced']) && is_array($refs['referenced']) ? $refs['referenced'] : [];
+        $map_attachment_ids = isset($refs['map_ids']) && is_array($refs['map_ids']) ? $refs['map_ids'] : [];
+        $attached_ids = isset($refs['attached']) && is_array($refs['attached']) ? $refs['attached'] : [];
+        // referenced_ids 现在覆盖全站正文 / meta / options 等真实引用；
+        // attached_ids 只是“挂在说明书下的子附件”这个弱信号，仅用于挑选保留副本。
+        $all_referenced = array_unique(array_merge($referenced_ids, $map_attachment_ids, $attached_ids));
 
         // 2. 处理本批（只取 CHUNK_SIZE 个）
         $batch = array_slice($all_ids, $offset, self::CHUNK_SIZE);
@@ -243,52 +247,63 @@ class Lisun_Manual_Image_Cleaner {
 
         // ---- 只处理当前这一个重复项 ----
         $dup    = $duplicates[$dup_index];
-        $dup_id = $dup['id'];
+        $dup_id = (int) $dup['id'];
+        $keeper_id = (int) $keeper_id;
 
-        $img_maps     = get_option('lisun_img_maps', []);
-        $maps_updated = false;
-
-        // 更新 lisun_img_maps
-        foreach ($img_maps as $name => &$entry) {
-            if (!empty($entry['attachment_id']) && intval($entry['attachment_id']) === $dup_id) {
-                $entry['attachment_id'] = $keeper_id;
-                $entry['url']           = $keeper_url;
-                $entry['thumb']         = wp_get_attachment_image_url($keeper_id, 'thumbnail');
-                $results['updated_maps']++;
-                $maps_updated = true;
-            }
-        }
-        unset($entry);
-
-        // 更新 post_content 引用
-        $results['updated_posts'] += self::update_content_image_refs($dup_id, $keeper_id, $keeper_url);
+        if (!isset($results['skipped_count'])) $results['skipped_count'] = 0;
+        if (!isset($results['skipped']) || !is_array($results['skipped'])) $results['skipped'] = [];
 
         if (!$dry_run) {
-            // 删除重复附件
-            $delete_result = wp_delete_attachment($dup_id, true);
-            if ($delete_result === false) {
-                $results['errors'][] = "无法删除附件 #{$dup_id}: {$dup['file']}";
+            $img_maps     = get_option('lisun_img_maps', []);
+            $maps_updated = false;
+
+            // 更新 lisun_img_maps
+            foreach ($img_maps as $name => &$entry) {
+                if (!empty($entry['attachment_id']) && intval($entry['attachment_id']) === $dup_id) {
+                    $entry['attachment_id'] = $keeper_id;
+                    $entry['url']           = $keeper_url;
+                    $entry['thumb']         = wp_get_attachment_image_url($keeper_id, 'thumbnail');
+                    $results['updated_maps']++;
+                    $maps_updated = true;
+                }
+            }
+            unset($entry);
+
+            // 写入映射表后再做“删除前实时复查”，避免把旧映射当成引用或漏掉新引用。
+            if ($maps_updated) {
+                update_option('lisun_img_maps', $img_maps);
+            }
+
+            // 只改写插件自己管理的 manual 正文；其它 post type 的正文不擅改，只保留附件。
+            $results['updated_posts'] += self::update_content_image_refs($dup_id, $keeper_id, $keeper_url);
+
+            /* 删除前实时重查全站引用（fresh=true，不受扫描快照影响）。
+               只要其它位置（其它 post type 正文、特色图 / ACF 等 post/term meta、options、
+               term 描述等）仍引用这个附件，就保留它，绝不物理删除。 */
+            $live = array_flip(self::get_all_referenced_attachment_ids(true));
+            if (isset($live[$dup_id])) {
+                $results['skipped_count']++;
+                $results['skipped'][] = $dup_id;
             } else {
-                $results['deleted_count']++;
-                $results['freed_bytes'] += $dup['size'];
-                // 缩略图大小已经在 wp_delete_attachment 中随物理文件删除了，
-                // 这里只统计即可
-                $meta = wp_get_attachment_metadata($dup_id);
-                if (!empty($meta['sizes'])) {
-                    foreach ($meta['sizes'] as $size_info) {
-                        if (!empty($size_info['file'])) {
-                            $thumb_path = dirname($dup['path']) . '/' . $size_info['file'];
-                            if (file_exists($thumb_path)) {
-                                $results['freed_bytes'] += filesize($thumb_path);
+                $meta_before = wp_get_attachment_metadata($dup_id);
+                $delete_result = wp_delete_attachment($dup_id, true);
+                if ($delete_result === false || is_wp_error($delete_result)) {
+                    $results['errors'][] = "无法删除附件 #{$dup_id}: {$dup['file']}";
+                } else {
+                    $results['deleted_count']++;
+                    $results['freed_bytes'] += $dup['size'];
+                    if (!empty($meta_before['sizes'])) {
+                        foreach ($meta_before['sizes'] as $size_info) {
+                            if (!empty($size_info['file'])) {
+                                $thumb_path = dirname($dup['path']) . '/' . $size_info['file'];
+                                if (file_exists($thumb_path)) {
+                                    $results['freed_bytes'] += filesize($thumb_path);
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-
-        if ($maps_updated && !$dry_run) {
-            update_option('lisun_img_maps', $img_maps);
         }
 
         // ---- 计算下一个位置 ----
@@ -351,60 +366,354 @@ class Lisun_Manual_Image_Cleaner {
         return array_unique($ids);
     }
 
-    private static function get_all_referenced_attachment_ids() {
+    /** 挂在 manual 文章下的子附件（弱信号，仅用于挑选保留副本；不作为“其它引用”阻止删除）。 */
+    private static function get_attached_attachment_ids() {
         global $wpdb;
-
-        $ids = [];
-        $posts = $wpdb->get_results("
-            SELECT ID, post_content FROM {$wpdb->posts}
-            WHERE post_type = 'manual' AND post_content LIKE '%wp-image-%'
-        ");
-
-        foreach ($posts as $post) {
-            if (preg_match_all('/wp-image-(\d+)/', $post->post_content, $m)) {
-                foreach ($m[1] as $id) $ids[] = intval($id);
-            }
-        }
-
-        $child_ids = $wpdb->get_col("
+        $ids = $wpdb->get_col("
             SELECT ID FROM {$wpdb->posts}
             WHERE post_type = 'attachment'
               AND post_parent IN (SELECT ID FROM {$wpdb->posts} WHERE post_type = 'manual')
         ");
-        foreach ($child_ids as $id) $ids[] = intval($id);
+        return array_map('intval', (array) $ids);
+    }
 
-        return array_unique($ids);
+    /**
+     * 全站引用扫描：返回仍被引用的附件 ID（宁可多报，不可漏报）。
+     *
+     * 覆盖：
+     *  - 所有 post type / 状态的 post_content：wp-image-N、wp-att-N、attachment_N、gallery 短代码
+     *    （ids/include）、Gutenberg/页面构建器 JSON 的 id 字段、/uploads/ 下的图片 URL；
+     *  - 全部 post meta（含特色图 _thumbnail_id、ACF、页面构建器设置等）与 term meta；
+     *  - term 描述；
+     *  - 全部 options（跳过 transients —— 那是缓存，包括本插件自己的扫描快照）。
+     *
+     * @param bool $fresh true 时忽略同一请求内的缓存重查（清理前实时校验用）
+     * @return int[]
+     */
+    public static function get_all_referenced_attachment_ids($fresh = false) {
+        static $cache = null;
+        if (!$fresh && is_array($cache)) {
+            return $cache;
+        }
+        $ids = [];
+        self::collect_post_content_refs($ids);
+        self::collect_term_description_refs($ids);
+        self::collect_meta_refs($ids);
+        self::collect_option_refs($ids);
+        $ids = array_values(array_unique(array_filter(array_map('intval', array_keys($ids)))));
+        sort($ids);
+        $cache = $ids;
+        return $cache;
+    }
+
+    /** 所有 post type / 状态的正文（分块读取，避免一次拉取全部正文占满内存）。 */
+    private static function collect_post_content_refs(array &$ids) {
+        global $wpdb;
+        $last_id = 0;
+        do {
+            $rows = $wpdb->get_results(
+                "SELECT ID, post_content FROM {$wpdb->posts}"
+                . " WHERE ID > " . (int) $last_id
+                . " AND post_content <> ''"
+                . " AND (post_content LIKE '%wp-image-%' OR post_content LIKE '%wp-att-%'"
+                . " OR post_content LIKE '%attachment_%' OR post_content LIKE '%[gallery%'"
+                . " OR post_content LIKE '%uploads/%' OR post_content LIKE '%\"id\":%')"
+                . " ORDER BY ID ASC LIMIT 200"
+            );
+            if (empty($rows)) {
+                break;
+            }
+            foreach ($rows as $row) {
+                $last_id = max($last_id, (int) $row->ID);
+                self::extract_refs_from_text((string) $row->post_content, $ids);
+            }
+        } while (count($rows) === 200);
+    }
+
+    private static function collect_term_description_refs(array &$ids) {
+        global $wpdb;
+        if (empty($wpdb->term_taxonomy)) {
+            return;
+        }
+        $rows = $wpdb->get_results(
+            "SELECT term_taxonomy_id, description FROM {$wpdb->term_taxonomy} WHERE description <> ''"
+        );
+        foreach ((array) $rows as $row) {
+            self::extract_refs_from_text((string) $row->description, $ids);
+        }
+    }
+
+    /** 全部 post meta + term meta。 */
+    private static function collect_meta_refs(array &$ids) {
+        global $wpdb;
+        foreach (['postmeta' => 'post_id', 'termmeta' => 'term_id'] as $table => $object_col) {
+            if (empty($wpdb->$table)) {
+                continue;
+            }
+            $table_name = $wpdb->$table;
+            $last = 0;
+            do {
+                $rows = $wpdb->get_results(
+                    "SELECT meta_id, {$object_col} AS object_id, meta_key, meta_value FROM {$table_name}"
+                    . " WHERE meta_id > " . (int) $last
+                    . " ORDER BY meta_id ASC LIMIT 500"
+                );
+                if (empty($rows)) {
+                    break;
+                }
+                foreach ($rows as $row) {
+                    $last = max($last, (int) $row->meta_id);
+                    if (self::is_noise_meta_key((string) $row->meta_key)) {
+                        continue;
+                    }
+                    self::extract_refs_from_value($row->meta_value, $ids);
+                }
+            } while (count($rows) === 500);
+        }
+    }
+
+    /** 全部 options（跳过 transients 与插件自己的扫描快照，否则扫描结果会把自己算成引用）。 */
+    private static function collect_option_refs(array &$ids) {
+        global $wpdb;
+        $rows = $wpdb->get_results("SELECT option_name, option_value FROM {$wpdb->options}");
+        foreach ((array) $rows as $row) {
+            $name = (string) $row->option_name;
+            if ($name === '') {
+                continue;
+            }
+            if (strpos($name, '_transient_') === 0 || strpos($name, '_site_transient_') === 0) {
+                continue;
+            }
+            if (strpos($name, 'lisun_img_scan_') === 0) {
+                continue;
+            }
+            self::extract_refs_from_value($row->option_value, $ids);
+        }
+    }
+
+    /**
+     * 明确不属于“引用”的 meta：附件自身的尺寸/文件信息、编辑锁、模板名等。
+     * 不跳过的话，_wp_attachment_metadata 里的宽高/文件大小数字会被误当成附件 ID，
+     * 让所有重复图看起来都被引用、清理永远无效。
+     */
+    private static function is_noise_meta_key($key) {
+        static $skip = [
+            '_wp_attachment_metadata', '_wp_attachment_backup_sizes', '_wp_attached_file',
+            '_wp_attachment_image_alt', '_edit_lock', '_edit_last', '_wp_page_template',
+            '_wp_old_slug', '_wp_old_date', '_wp_trash_meta_time', '_wp_trash_meta_status',
+        ];
+        if (in_array($key, $skip, true)) {
+            return true;
+        }
+        return strpos($key, '_wp_attachment_metadata') === 0;
+    }
+
+    /** 从 meta / option 的值里提取附件 ID（整数、ID 列表、序列化/JSON、URL）。 */
+    private static function extract_refs_from_value($value, array &$ids) {
+        if (is_int($value)) {
+            if ($value > 0) $ids[$value] = true;
+            return;
+        }
+        if (is_array($value)) {
+            foreach ($value as $k => $v) {
+                if (is_int($k) && $k > 0) $ids[$k] = true;
+                self::extract_refs_from_value($v, $ids);
+            }
+            return;
+        }
+        if (is_object($value)) {
+            self::extract_refs_from_value(get_object_vars($value), $ids);
+            return;
+        }
+        if (!is_string($value)) {
+            return;
+        }
+        $s = trim($value);
+        if ($s === '') {
+            return;
+        }
+
+        // 单个整数（_thumbnail_id、ACF 图片 ID 等）或逗号分隔 ID 列表（图库字段等）
+        if (preg_match('/^\d+$/', $s)) {
+            $n = (int) $s;
+            if ($n > 0) $ids[$n] = true;
+            return;
+        }
+        if (preg_match('/^\d+(?:\s*,\s*\d+)+$/', $s)) {
+            foreach (preg_split('/\s*,\s*/', $s) as $n) {
+                if ((int) $n > 0) $ids[(int) $n] = true;
+            }
+            return;
+        }
+
+        // 序列化 / JSON（ACF、页面构建器、theme_mods 等）
+        $decoded = null;
+        // 直接用 serialize 的形态判断，不依赖 WordPress 的 is_serialized()（方便独立测试）。
+        if (preg_match('/^(?:a|O|s|i|d|b):/', $s) || $s === 'N;') {
+            $decoded = @unserialize(trim($s), ['allowed_classes' => false]);
+        } elseif ($s[0] === '{' || $s[0] === '[') {
+            $decoded = json_decode($s, true);
+        }
+        if (is_array($decoded)) {
+            self::extract_refs_from_value($decoded, $ids);
+        }
+
+        self::extract_refs_from_text($s, $ids);
+    }
+
+    /** 从正文 / 文本中提取附件 ID：wp-image-N、attachment_N、gallery 短代码、内嵌 JSON 的 id、图片 URL。 */
+    private static function extract_refs_from_text($text, array &$ids) {
+        if (!is_string($text) || $text === '') {
+            return;
+        }
+        foreach ([
+            '/wp-image-(\d+)/i',
+            '/wp-att-(\d+)/i',
+            '/(?<![A-Za-z0-9_])attachment_(\d+)/i',
+        ] as $pattern) {
+            if (preg_match_all($pattern, $text, $m)) {
+                foreach ($m[1] as $n) {
+                    if ((int) $n > 0) $ids[(int) $n] = true;
+                }
+            }
+        }
+
+        // [gallery ids="1,2,3"] / [gallery include="..."]
+        if (preg_match_all('/\[gallery\b[^\]]*\]/i', $text, $g)) {
+            foreach ($g[0] as $shortcode) {
+                if (preg_match_all('/\b(?:ids|include)\s*=\s*["\']?([0-9,\s]+)/i', $shortcode, $gm)) {
+                    foreach ($gm[1] as $list) {
+                        foreach (preg_split('/[,\s]+/', trim($list)) as $n) {
+                            if ((int) $n > 0) $ids[(int) $n] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Gutenberg / 页面构建器内嵌 JSON 中的 id 字段
+        if (preg_match_all('/["\'](?:id|ids|image_id|attachment_id|thumbnail_id|featured_image)["\']\s*[:=]\s*["\']?\[?\s*([0-9,\s]+)/i', $text, $m)) {
+            foreach ($m[1] as $list) {
+                foreach (preg_split('/[,\s]+/', trim($list)) as $n) {
+                    if ((int) $n > 0) $ids[(int) $n] = true;
+                }
+            }
+        }
+        // data-id="123" / data-attachment-id="123"
+        if (preg_match_all('/\bdata-(?:id|ids|attachment-id|image-id)\s*=\s*["\']([0-9,\s]+)["\']/i', $text, $m)) {
+            foreach ($m[1] as $list) {
+                foreach (preg_split('/[,\s]+/', trim($list)) as $n) {
+                    if ((int) $n > 0) $ids[(int) $n] = true;
+                }
+            }
+        }
+
+        // 图片 URL：先处理 JSON 转义（\/）和 HTML 实体，再解析 /uploads/ 下的地址
+        if (strpos($text, 'uploads') === false) {
+            return;
+        }
+        $check = html_entity_decode(str_replace('\\/', '/', $text), ENT_QUOTES, 'UTF-8');
+        if (preg_match_all('~https?://[^\s"\'<>()]+~i', $check, $m)) {
+            foreach (array_unique($m[0]) as $url) {
+                $url = rtrim($url, ".,;:!?]}>");
+                if (strpos($url, '/uploads/') === false) {
+                    continue;
+                }
+                $aid = self::resolve_attachment_id_from_url($url);
+                if ($aid > 0) $ids[$aid] = true;
+            }
+        }
+    }
+
+    /** URL → 附件 ID；找不到精确匹配时去掉 -WxH 尺寸后缀再试一次（缩略图 URL）。 */
+    private static function resolve_attachment_id_from_url($url) {
+        static $cache = [];
+        $url = preg_replace('/[?#].*$/', '', (string) $url);
+        if ($url === '') {
+            return 0;
+        }
+        if (array_key_exists($url, $cache)) {
+            return $cache[$url];
+        }
+        $id = 0;
+        if (function_exists('attachment_url_to_postid')) {
+            $id = (int) attachment_url_to_postid($url);
+            if ($id <= 0 && preg_match('/-\d+x\d+(\.[A-Za-z0-9]+)$/', $url)) {
+                $id = (int) attachment_url_to_postid(preg_replace('/-\d+x\d+(\.[A-Za-z0-9]+)$/', '$1', $url));
+            }
+        }
+        $cache[$url] = $id;
+        return $id;
     }
 
     private static function update_content_image_refs($old_id, $new_id, $new_url) {
         global $wpdb;
         $count = 0;
+        $old_id = (int) $old_id;
+        $new_id = (int) $new_id;
         $old_url = wp_get_attachment_url($old_id);
 
-        $posts = $wpdb->get_results($wpdb->prepare("
+        // 只取可能命中的 manual 正文：wp-image-ID、JSON "id":ID、旧 URL。
+        $like = ["post_content LIKE %s"];
+        $args = ['%wp-image-' . $old_id . '%'];
+        $like[] = "post_content LIKE %s";
+        $args[] = '%"id":' . $old_id . '%';
+        if ($old_url) {
+            $like[] = "post_content LIKE %s";
+            $args[] = '%' . $wpdb->esc_like($old_url) . '%';
+        }
+        array_unshift($args, "
             SELECT ID, post_content FROM {$wpdb->posts}
             WHERE post_type = 'manual'
-              AND (post_content LIKE %s OR post_content LIKE %s)
-        ", '%wp-image-' . $old_id . '%', '%' . $wpdb->esc_like($old_id) . '%'));
+              AND (" . implode(' OR ', $like) . ")
+        ");
+        $posts = $wpdb->get_results($wpdb->prepare(...$args));
 
         foreach ($posts as $post) {
             $content = $post->post_content;
             $changed = false;
 
-            if (strpos($content, 'wp-image-' . $old_id) !== false) {
-                $content = str_replace('wp-image-' . $old_id, 'wp-image-' . $new_id, $content);
+            // 必须带数字边界：wp-image-12 不能改到 wp-image-123 上。
+            $replaced = preg_replace('/wp-image-' . $old_id . '(?![0-9])/', 'wp-image-' . $new_id, $content, -1, $hits);
+            if (is_string($replaced) && $hits > 0) {
+                $content = $replaced;
                 $changed = true;
             }
-            if (strpos($content, '"id":' . $old_id) !== false) {
-                $content = preg_replace('/"id":\s*' . $old_id . '/', '"id":' . $new_id, $content);
+            // Gutenberg / 页面构建器 JSON 的 "id":N（同样不能改到 "id":N0 上）。
+            $replaced = preg_replace('/("id"\s*:\s*)' . $old_id . '(?![0-9])/', '${1}' . $new_id, $content, -1, $hits);
+            if (is_string($replaced) && $hits > 0) {
+                $content = $replaced;
+                $changed = true;
+            }
+            // 经典编辑器 [gallery ids="..."] / include="..." 里的 ID。
+            $replaced = preg_replace_callback('/\[gallery\b[^\]]*\]/i', static function ($sc) use ($old_id, $new_id) {
+                return preg_replace_callback(
+                    '/(\b(?:ids|include)\s*=\s*["\']?)([0-9][0-9,\s]*)/i',
+                    static function ($attr) use ($old_id, $new_id) {
+                        return $attr[1] . preg_replace('/(?<!\d)' . $old_id . '(?!\d)/', (string) $new_id, $attr[2]);
+                    },
+                    $sc[0]
+                );
+            }, $content, -1, $hits);
+            if (is_string($replaced) && $hits > 0 && $replaced !== $content) {
+                $content = $replaced;
                 $changed = true;
             }
             if ($old_url && strpos($content, $old_url) !== false) {
-                $content = str_replace($old_url, $new_url, $content);
-                $changed = true;
+                $replaced = preg_replace_callback(
+                    '~' . preg_quote($old_url, '~') . '(?![A-Za-z0-9_.%-])~i',
+                    static function () use ($new_url) { return $new_url; },
+                    $content,
+                    -1,
+                    $hits
+                );
+                if (is_string($replaced) && $hits > 0) {
+                    $content = $replaced;
+                    $changed = true;
+                }
             }
 
-            if ($changed) {
+            if ($changed && is_string($content)) {
                 // Use the WordPress write path so post_modified, object cache
                 // and save_post_manual translation-staleness detection stay in
                 // sync with the actual Chinese source HTML.

@@ -240,7 +240,11 @@ function lisun_manual_preview_slugs() {
                . '</td><td>' . esc_html($r['old_slug']) . '</td><td>' . esc_html($r['new_slug']) . '</td></tr>';
         }
         echo '</table>';
-        echo '<a class="btn btn-go" href="' . admin_url('admin-ajax.php?action=lisun_fix_slugs') . '">确认执行，修改 ' . count($list) . ' 篇 →</a>';
+        $fix_url = add_query_arg(
+            ['action' => 'lisun_fix_slugs', '_wpnonce' => wp_create_nonce('lisun_fix_slugs')],
+            admin_url('admin-ajax.php')
+        );
+        echo '<a class="btn btn-go" href="' . esc_url($fix_url) . '">确认执行，修改 ' . count($list) . ' 篇 →</a>';
     }
     echo '<a class="btn btn-back" href="' . admin_url() . '">返回后台</a>';
     echo '</body></html>';
@@ -255,6 +259,7 @@ function lisun_manual_fix_slugs() {
     if (!current_user_can('manage_options')) {
         wp_die('Admin only.');
     }
+    check_ajax_referer('lisun_fix_slugs', '_wpnonce');
 
     $all = get_posts([
         'post_type'      => 'manual',
@@ -358,8 +363,17 @@ function lisun_manual_send_headers() {
         return;
     }
 
-    // 对非登录用户：允许 CDN/ESA 缓存，设合理的过期时间
-    if (!is_user_logged_in()) {
+    // 客户 cookie 认证不是 WP 登录，is_user_logged_in() 对它为 false。
+    // 门禁开启或出现客户认证 cookie 时，200 页面也不能进入公共缓存，
+    // 否则 CDN/ESA 会把已授权正文回放给匿名访客。
+    $customer_has_cookie = !empty($_COOKIE['lisun_manual_auth']);
+    $access_is_protected = (bool) get_option('lisun_password_enabled', false) || $customer_has_cookie;
+    if ($access_is_protected) {
+        nocache_headers();
+        header('Cache-Control: private, no-store, max-age=0');
+        header('Vary: Cookie', false);
+    } elseif (!is_user_logged_in()) {
+        // 只有门禁关闭时的公共页面允许 CDN/ESA 缓存。
         // s-maxage 给 CDN 边缘节点，max-age 给浏览器
         // stale-while-revalidate 允许 CDN 在后台异步刷新过期缓存
         header('Cache-Control: public, max-age=3600, s-maxage=86400, stale-while-revalidate=86400');
@@ -541,10 +555,12 @@ function lisun_manual_admin_enqueue($hook) {
     );
 
     if (strpos($hook, 'lisun-manual-customers') !== false) {
+        $share_css = LISUN_MANUAL_PATH . 'assets/css/admin-share.css';
+        $share_js  = LISUN_MANUAL_PATH . 'assets/js/admin-share.js';
         wp_enqueue_style('lisun-manual-share', LISUN_MANUAL_URL . 'assets/css/admin-share.css',
-            ['lisun-manual-admin'], filemtime(LISUN_MANUAL_PATH . 'assets/css/admin-share.css'));
+            ['lisun-manual-admin'], file_exists($share_css) ? filemtime($share_css) : LISUN_MANUAL_VERSION);
         wp_enqueue_script('lisun-manual-share', LISUN_MANUAL_URL . 'assets/js/admin-share.js',
-            ['jquery'], filemtime(LISUN_MANUAL_PATH . 'assets/js/admin-share.js'), true);
+            ['jquery'], file_exists($share_js) ? filemtime($share_js) : LISUN_MANUAL_VERSION, true);
     }
 
     wp_enqueue_script(
@@ -726,9 +742,6 @@ function lisun_manual_front_enqueue() {
 add_action('wp_enqueue_scripts', 'lisun_manual_front_enqueue');
 
 /**
- * 单页补丁：仅对 agm-500 页面生效的内联 CSS + JS
-
-/**
  * 说明书归档页 — 分类筛选 + 搜索过滤
  *
  * 根据 URL 参数 manual_cat / manual_subcat 找到对应分类，
@@ -777,13 +790,13 @@ function lisun_manual_filter_archive_query($query) {
             $placeholders = implode(',', array_fill(0, count($subcat_names), '%s'));
             $tags_a = $wpdb->get_col($wpdb->prepare("
                 SELECT DISTINCT t.name
-                FROM wp_terms pcat_t
-                JOIN wp_term_taxonomy pcat_tt ON pcat_tt.term_id = pcat_t.term_id AND pcat_tt.taxonomy = 'product'
-                JOIN wp_term_relationships pcat_tr ON pcat_tr.term_taxonomy_id = pcat_tt.term_taxonomy_id
-                JOIN wp_posts prod ON prod.ID = pcat_tr.object_id AND prod.post_type = 'products'
-                JOIN wp_term_relationships ptr ON ptr.object_id = prod.ID
-                JOIN wp_term_taxonomy ptt ON ptt.term_taxonomy_id = ptr.term_taxonomy_id AND ptt.taxonomy = 'post_tag'
-                JOIN wp_terms t ON t.term_id = ptt.term_id
+                FROM {$wpdb->terms} pcat_t
+                JOIN {$wpdb->term_taxonomy} pcat_tt ON pcat_tt.term_id = pcat_t.term_id AND pcat_tt.taxonomy = 'product'
+                JOIN {$wpdb->term_relationships} pcat_tr ON pcat_tr.term_taxonomy_id = pcat_tt.term_taxonomy_id
+                JOIN {$wpdb->posts} prod ON prod.ID = pcat_tr.object_id AND prod.post_type = 'products'
+                JOIN {$wpdb->term_relationships} ptr ON ptr.object_id = prod.ID
+                JOIN {$wpdb->term_taxonomy} ptt ON ptt.term_taxonomy_id = ptr.term_taxonomy_id AND ptt.taxonomy = 'post_tag'
+                JOIN {$wpdb->terms} t ON t.term_id = ptt.term_id
                 WHERE pcat_t.name COLLATE utf8mb4_unicode_520_ci IN ({$placeholders})
             ", ...$subcat_names));
             $all_terms = array_merge($all_terms, $tags_a ?: []);
@@ -873,10 +886,10 @@ function lisun_get_product_videos_by_model($model, $lang = null) {
             $site_lang = ($lang !== null) ? $lang : get_option('lisun_page_lang', 'zh');
             if ($site_lang === 'en') {
                 // YouTube: product-video-item 存的是视频 ID（如 zfa9EEl95aI）
-                $video_url = 'https://www.youtube.com/watch?v=' . $aid;
+                $video_url = 'https://www.youtube.com/watch?v=' . rawurlencode((string) $aid);
             } else {
                 // Bilibili: product-video-item 存的是 aid
-                $video_url = '//player.bilibili.com/player.html?aid=' . $aid . '&page=1&autoplay=0';
+                $video_url = '//player.bilibili.com/player.html?aid=' . rawurlencode((string) $aid) . '&page=1&autoplay=0';
             }
             $videos[] = [
                 'name' => $name ?: 'Video',
@@ -897,7 +910,16 @@ function lisun_get_product_videos_by_model($model, $lang = null) {
  */
 function lisun_manual_ajax_setcookie() {
     if (!empty($_GET['bd_vid'])) {
-        setcookie('bd_vid', $_GET['bd_vid'], time() + 30 * 86400, '/');
+        $bd_vid = sanitize_text_field(wp_unslash($_GET['bd_vid']));
+        if ($bd_vid !== '') {
+            setcookie('bd_vid', $bd_vid, [
+                'expires'  => time() + 30 * 86400,
+                'path'     => '/',
+                'secure'   => is_ssl(),
+                'httponly' => true,
+                'samesite' => 'Lax',
+            ]);
+        }
     }
     wp_send_json_success();
 }

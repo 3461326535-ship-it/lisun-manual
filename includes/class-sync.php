@@ -39,7 +39,10 @@ class Lisun_Manual_Sync {
                 'methods'  => 'POST',
                 'callback' => [__CLASS__, 'rest_receive_translation'],
                 'permission_callback' => function () {
-                    return current_user_can('edit_posts');
+                    // This endpoint can publish/overwrite manuals and writes
+                    // metadata. edit_posts includes Contributors and is never
+                    // sufficient authorization here.
+                    return current_user_can('manage_options');
                 },
             ]);
         });
@@ -60,11 +63,15 @@ class Lisun_Manual_Sync {
         $tags    = $request->get_param('tags') ?? [];
         $source_id = intval($request->get_param('source_id') ?? 0);
 
-        if (empty($title) || empty($content)) {
+        if (empty($title) || !is_string($content) || $content === '') {
             return new WP_REST_Response(['success' => false, 'message' => 'title 和 content 必填'], 200);
         }
         if ($source_id <= 0) {
             return new WP_REST_Response(['success' => false, 'message' => 'source_id 必填，拒绝无身份同步'], 200);
+        }
+        $allowed_statuses = ['draft', 'pending', 'private', 'publish'];
+        if (!in_array($status, $allowed_statuses, true)) {
+            return new WP_REST_Response(['success' => false, 'message' => '不允许的文章状态'], 200);
         }
 
         // JSON 可以合法携带 NUL，但 MySQL/WP 写文章时会拒绝这类字节。
@@ -107,9 +114,12 @@ class Lisun_Manual_Sync {
             'post_name'    => $slug ?: sanitize_title($title),
         ];
 
-        // 临时关闭 KSES 过滤，避免 <style> 标签被 WordPress 剥离
-        // （非管理员用户通过 REST API 插入内容时，wp_insert_post 会执行 wp_kses_post）
-        kses_remove_filters();
+        // Keep WordPress's normal KSES path. Administrators with
+        // unfiltered_html may still send <style> blocks; users without it get
+        // wp_kses_post(), instead of globally disabling the filter.
+        if (!current_user_can('unfiltered_html')) {
+            $content = wp_kses_post($content);
+        }
 
         if ($existing_id) {
             $post_data['ID'] = $existing_id;
@@ -117,9 +127,6 @@ class Lisun_Manual_Sync {
         } else {
             $post_id = wp_insert_post($post_data, true);
         }
-
-        // 恢复 KSES 过滤
-        kses_init_filters();
 
         if (is_wp_error($post_id)) {
             global $wpdb;
@@ -134,9 +141,28 @@ class Lisun_Manual_Sync {
             return new WP_REST_Response(['success' => false, 'message' => $post_id->get_error_message()], 200);
         }
 
-        // 写入 meta（直接操作，不依赖 show_in_rest）
+        // 写入 meta：只允许远程推送实际使用的键。同步端点是管理员权限，
+        // 仍不能把请求 JSON 当成任意 update_post_meta 的入口。
         if (!empty($meta) && is_array($meta)) {
+            $allowed_meta = [
+                '_lisun_manual_lang',
+                '_lisun_manual_source_id',
+                '_lisun_manual_software',
+                'title', 'description', 'keywords', 'product-no',
+                'rank_math_title', 'rank_math_description', 'rank_math_focus_keyword',
+            ];
             foreach ($meta as $key => $value) {
+                if (!is_string($key) || !in_array($key, $allowed_meta, true)) continue;
+                if ($key === '_lisun_manual_source_id') {
+                    $value = absint($value);
+                } elseif ($key === '_lisun_manual_software') {
+                    $value = is_string($value) ? $value : wp_json_encode($value, JSON_UNESCAPED_UNICODE);
+                } elseif ($key === '_lisun_manual_lang') {
+                    $value = sanitize_key((string) $value);
+                    if ($value === '') continue;
+                } else {
+                    $value = sanitize_text_field((string) $value);
+                }
                 update_post_meta($post_id, $key, $value);
             }
         }
@@ -310,8 +336,16 @@ class Lisun_Manual_Sync {
                 . ' body=' . substr((string) $body_text, 0, 1000));
         }
 
-        if (!$data || empty($data['success'])) {
-            $message = $data['message'] ?? ('HTTP ' . $http_code);
+        if ($http_code < 200 || $http_code >= 300) {
+            $message = is_array($data) && isset($data['message'])
+                ? (string) $data['message'] : ('HTTP ' . $http_code);
+            return new WP_Error(
+                'api_error',
+                '远程同步接口错误（' . esc_url_raw($api_url) . '）：' . $message
+            );
+        }
+        if (!is_array($data) || empty($data['success'])) {
+            $message = is_array($data) && isset($data['message']) ? $data['message'] : ('HTTP ' . $http_code);
             return new WP_Error(
                 'api_error',
                 '远程同步接口错误（' . esc_url_raw($api_url) . '）：' . $message
@@ -319,6 +353,9 @@ class Lisun_Manual_Sync {
         }
 
         $remote_id = intval($data['id'] ?? 0);
+        if ($remote_id <= 0) {
+            return new WP_Error('invalid_remote_id', '远程同步接口返回成功但缺少有效页面 ID');
+        }
         update_post_meta($zh_post_id, '_lisun_manual_remote_id', $remote_id);
         return $remote_id;
     }

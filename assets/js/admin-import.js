@@ -629,6 +629,7 @@
         var currentChunkIndex = 0;
         var completed = false;   // 防止重试竞态导致 onComplete 被调用多次
         var currentXHR = null;   // 当前 AJAX 请求引用，用于重试前 abort
+        var lastChunkWaitRetries = 0; // 最后一片已发送但服务端未确认拼接时的等待重试次数
 
         // 零字节文件
         if (totalChunks === 0) {
@@ -696,6 +697,25 @@
                                 message: '上传完成'
                             });
                         } else {
+                            // 最后一片已发出但服务端尚未确认拼接（另一请求正在拼接，或上一次
+                            // “已拼接”的响应丢失后重试）：保持索引不变，稍后重发最后一片。
+                            // 服务端对同一 upload_id 的重复分片/已完成结果均幂等。
+                            if (currentChunkIndex + 1 >= totalChunks) {
+                                handleChunkError._retries = 0;
+                                lastChunkWaitRetries++;
+                                if (lastChunkWaitRetries > 60) {
+                                    completed = true;
+                                    hideProgress('#lisun-doc-progress');
+                                    onComplete({
+                                        filename: file.name,
+                                        status: 'error',
+                                        message: '分片已上传但服务端长时间未确认拼接，请刷新页面检查文件列表后再重试'
+                                    });
+                                    return;
+                                }
+                                setTimeout(sendNextChunk, 1000);
+                                return;
+                            }
                             // 分片已接收，继续下一片
                             currentChunkIndex++;
                             handleChunkError._retries = 0;  // 新分片，重置重试计数
@@ -1082,11 +1102,36 @@
                 });
             }
 
-            function fallbackToSyncImport() {
+            function finishBatchFromLookup(textStatus, stateData) {
+                if (stateData.state === 'imported' || stateData.state === 'done') {
+                    completeBatchItem(true, '', stateData.job || stateData.result || {});
+                } else if (stateData.state === 'error') {
+                    completeBatchItem(false, (stateData.job && stateData.job.message) || '导入失败');
+                } else if (stateData.state === 'processing' && stateData.job_id) {
+                    pollBatchImportJob(stateData.job_id, 0);
+                } else if (stateData.state === 'none' && textStatus !== 'timeout') {
+                    // 服务端明确确认当前没有该文件的任务，且本次不是超时，才允许同步兜底。
+                    fallbackToSyncImport();
+                } else {
+                    completeBatchItem(false, '无法确认后台导入任务状态；请刷新页面查看文章列表确认，不要重复提交。');
+                }
+            }
+
+            function recoverBatchAfterAsyncFailure(textStatus) {
                 if (item.target) {
                     completeBatchItem(false, '替换请求未被异步接口确认；已停止此篇，请核对旧文章状态后重试。');
                     return;
                 }
+                lookupImportJob(item.storedName, function (err, stateData) {
+                    if (err) {
+                        completeBatchItem(false, '无法确认后台导入任务状态；请刷新页面查看文章列表确认，不要重复提交。');
+                        return;
+                    }
+                    finishBatchFromLookup(textStatus, stateData);
+                });
+            }
+
+            function fallbackToSyncImport() {
                 $.ajax({
                     url: ajaxUrl,
                     type: 'POST',
@@ -1124,11 +1169,11 @@
                 if (response.success && response.data && response.data.job_id) {
                     pollBatchImportJob(response.data.job_id, 0);
                 } else {
-                    fallbackToSyncImport();
+                    recoverBatchAfterAsyncFailure('response');
                 }
-            }).fail(function () {
-                // 老环境不支持异步接口时保留同步兜底。
-                fallbackToSyncImport();
+            }).fail(function (jqXHR, textStatus) {
+                // 超时可能意味着后台仍在处理（ignore_user_abort）：先查询原 job，绝不直接再发一次同步导入。
+                recoverBatchAfterAsyncFailure(textStatus || 'error');
             });
         }
 
@@ -1230,6 +1275,70 @@
         var $progressMsg = $('<div class="notice notice-info inline"><p>正在导入 ' + escapeHtml(storedName) + ' ...</p></div>');
         $results.append($progressMsg);
 
+        function startSyncFallback() {
+            $progressMsg.find('p').text('异步不可用，使用同步导入（大文件可能较慢）...');
+            $.post(ajaxUrl, $.extend({
+                action: 'lisun_do_import',
+                stored_name: storedName,
+                post_title: title,
+                _nonce: nonce
+            }, replaceData), function (syncResp) {
+                handleImportResult(syncResp, row, $btn, $spinner, $progressMsg, $results);
+            }).fail(function () {
+                $progressMsg.remove();
+                $btn.prop('disabled', false);
+                $spinner.removeClass('is-active');
+                alert('导入失败: 请求超时');
+            });
+        }
+
+        function finishSingleFromLookup(textStatus, stateData) {
+            if (stateData.state === 'processing' && stateData.job_id) {
+                pollImportJob(stateData.job_id, row, $btn, $spinner, $progressMsg, $results);
+            } else if (stateData.state === 'imported' || stateData.state === 'done') {
+                handleImportResult({
+                    success: true,
+                    data: stateData.job || stateData.result || {}
+                }, row, $btn, $spinner, $progressMsg, $results);
+            } else if (stateData.state === 'error') {
+                $progressMsg.remove();
+                $btn.prop('disabled', false);
+                $spinner.removeClass('is-active');
+                $results.append('<div class="notice notice-error inline"><p>' +
+                    escapeHtml((stateData.job && stateData.job.message) || '导入失败') + '</p></div>');
+            } else if (stateData.state === 'none' && textStatus !== 'timeout' && !replacing) {
+                // 仅当服务端明确确认没有任务且不是超时时，才允许同步兜底。
+                startSyncFallback();
+            } else {
+                $progressMsg.remove();
+                $btn.prop('disabled', false);
+                $spinner.removeClass('is-active');
+                alert('无法确认后台导入任务状态；请刷新页面查看文章列表确认，不要重复提交。');
+            }
+        }
+
+        function recoverSingleAfterAsyncFailure(textStatus) {
+            if (replacing) {
+                $progressMsg.remove();
+                $btn.prop('disabled', false);
+                $spinner.removeClass('is-active');
+                alert(textStatus === 'timeout'
+                    ? '覆盖导入请求超时，未确认是否已开始；请刷新旧文章核对，不要重复提交。'
+                    : '覆盖导入未启动，请重新核对目标。');
+                return;
+            }
+            lookupImportJob(storedName, function (err, stateData) {
+                if (err) {
+                    $progressMsg.remove();
+                    $btn.prop('disabled', false);
+                    $spinner.removeClass('is-active');
+                    alert('无法确认后台导入任务状态；请刷新页面查看文章列表确认，不要重复提交。');
+                    return;
+                }
+                finishSingleFromLookup(textStatus, stateData);
+            });
+        }
+
         $.ajax({
             url: ajaxUrl,
             method: 'POST',
@@ -1244,32 +1353,17 @@
             if (response.success && response.data && response.data.job_id) {
                 pollImportJob(response.data.job_id, row, $btn, $spinner, $progressMsg, $results);
             } else {
-                // 降级到同步导入
                 if (replacing) {
                     $progressMsg.remove(); $btn.prop('disabled', false); $spinner.removeClass('is-active');
                     alert((response.data && response.data.message) || '覆盖导入未启动，请重新核对目标。');
                     return;
                 }
-                $progressMsg.find('p').text('异步不可用，使用同步导入（大文件可能较慢）...');
-                $.post(ajaxUrl, $.extend({
-                    action: 'lisun_do_import',
-                    stored_name: storedName,
-                    post_title: title,
-                    _nonce: nonce
-                }, replaceData), function (syncResp) {
-                    handleImportResult(syncResp, row, $btn, $spinner, $progressMsg, $results);
-                }).fail(function () {
-                    $progressMsg.remove();
-                    $btn.prop('disabled', false);
-                    $spinner.removeClass('is-active');
-                    alert('导入失败: 请求超时');
-                });
+                // 先查询原 job / 完成记录，确认为“无任务”才同步兜底，避免重复入库。
+                recoverSingleAfterAsyncFailure('response');
             }
-        }).fail(function () {
-            $progressMsg.remove();
-            $btn.prop('disabled', false);
-            $spinner.removeClass('is-active');
-            alert('导入失败: 无法连接到服务器');
+        }).fail(function (jqXHR, textStatus) {
+            // 10s 超时不等于失败：后台可能仍在写库，必须先确认原 job，绝不直接同步重发。
+            recoverSingleAfterAsyncFailure(textStatus || 'error');
         });
     });
 
@@ -1371,6 +1465,31 @@
     /**
      * 处理导入结果（同步和异步统一入口）
      */
+    /**
+     * 异步导入请求超时/失败后，按 stored_name 查询原任务。
+     * callback(err, data)；data.state 为 processing / imported / done / error / none 之一。
+     */
+    function lookupImportJob(storedName, callback) {
+        $.ajax({
+            url: ajaxUrl,
+            type: 'POST',
+            data: {
+                action: 'lisun_import_lookup',
+                stored_name: storedName,
+                _nonce: nonce
+            },
+            timeout: 15000
+        }).done(function (response) {
+            if (response && response.success && response.data && typeof response.data.state === 'string') {
+                callback(null, response.data);
+            } else {
+                callback(new Error((response && response.data && response.data.message) || 'status unavailable'), null);
+            }
+        }).fail(function () {
+            callback(new Error('status request failed'), null);
+        });
+    }
+
     function handleImportResult(response, row, $btn, $spinner, $progressMsg, $results) {
         $btn.prop('disabled', false);
         $spinner.removeClass('is-active');

@@ -382,6 +382,9 @@ class Lisun_Manual_Settings {
             'min'     => 100,
             'max'     => 10000,
         ]);
+        self::add_field('lisun_ipgeo_api_key', __('IP 地理位置 API Key（ipgeolocation.io）', 'lisun-manual'), 'password', $group, $page, 'lisun_password', [
+            'description' => __('可选。留空时访问日志仍记录访问，但不查询国家/城市，也不会向第三方发送 IP。'),
+        ]);
 
         // ===== 客户管理权限 =====
         add_settings_section(
@@ -1449,6 +1452,9 @@ class Lisun_Manual_Settings {
      * AJAX: 测试远程站连接
      */
     public static function ajax_test_connection() {
+        if (!current_user_can('manage_options')) {
+            wp_send_json_error(['message' => __('权限不足。', 'lisun-manual')]);
+        }
         if (!wp_verify_nonce($_POST['_nonce'] ?? '', 'lisun_manual_nonce')) {
             wp_send_json_error(['message' => 'Nonce error']);
         }
@@ -1468,6 +1474,9 @@ class Lisun_Manual_Settings {
     public static function ajax_test_deepseek() {
         ob_start();
 
+        if (!current_user_can('manage_options')) {
+            wp_send_json_error(['message' => __('权限不足。', 'lisun-manual')]);
+        }
         if (!wp_verify_nonce($_POST['_nonce'] ?? '', 'lisun_manual_nonce')) {
             wp_send_json_error(['message' => '安全验证失败，请刷新页面后重试']);
         }

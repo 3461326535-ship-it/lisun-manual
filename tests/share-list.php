@@ -6,6 +6,9 @@ trait Lisun_Manual_Nonce_Trait {
     private static function check_nonce() {
         if (($_POST['_nonce'] ?? '') !== 'ok') wp_send_json_error([]);
     }
+    private static function check_nonce_only() {
+        self::check_nonce();
+    }
 }
 require dirname(__DIR__) . '/includes/class-customer.php';
 require dirname(__DIR__) . '/includes/class-access-control.php';
@@ -20,6 +23,19 @@ function wp_unslash($value) { return stripslashes($value); }
 function esc_attr($value) { return htmlspecialchars((string) $value, ENT_QUOTES); }
 function esc_html($value) { return esc_attr($value); }
 function wp_json_encode($value) { return json_encode($value); }
+class WP_Term {
+    public $term_id = 101;
+    public $slug = 'model1';
+    public $name = 'MODEL1';
+}
+function get_term($term_id, $taxonomy) { return (int) $term_id === 101 ? new WP_Term() : null; }
+function get_term_by($field, $value, $taxonomy) {
+    return in_array(strtolower((string) $value), ['model1', '101'], true) ? new WP_Term() : false;
+}
+function get_terms($args) { return [new WP_Term()]; }
+function get_posts($args) { return []; }
+function home_url($path = '') { return 'https://example.test' . $path; }
+function is_wp_error($value) { return false; }
 function get_permalink($id) { return false; }
 function current_time($format) { return '2026-12-18 12:34:56'; }
 function get_the_ID() { return 123; }
@@ -67,7 +83,7 @@ run_share('ajax_save', ['old_username' => 'Middle', 'doc_number' => 'New', 'pass
 $edited = Lisun_Manual_Customer::get_all()['New'];
 check_share($edited['note'] === "user's note" && $edited['password_plain'] === $pass && password_verify($pass, $edited['hash']), 'save password, preserve on blank and unslash note');
 $csv = tmpfile();
-fwrite($csv, "doc_number,password,type\nOld,pass,pre_sale\nNew,pass,pre_sale\nHidden,pass,pre_sale\n");
+fwrite($csv, "doc_number,password,type,doc_type,product_models\nOld,pass,pre_sale,quotation,MODEL1\nNew,pass,pre_sale,quotation,MODEL1\nHidden,pass,pre_sale,quotation,MODEL1\n");
 $_FILES['csv_file'] = ['tmp_name' => stream_get_meta_data($csv)['uri'], 'error' => UPLOAD_ERR_OK];
 $csvResult = run_share('ajax_import_csv', []);
 fclose($csv);
@@ -99,4 +115,7 @@ check_share($response['page'] === 2 && $response['total'] === 63 && strpos($resp
 $response = run_share('ajax_share_list', ['panel' => 'accounts', 'search' => 's2', 'size' => 100]);
 check_share($response['size'] === 100 && strpos($response['html'], '"item21"') !== false, 'partial serial search and custom page size');
 run_share('ajax_delete_logs', []);
-check_share(!$opts['lisun_access_logs'] && Lisun_Manual_Customer::get_all()['New']['last_visit'] === current_time('mysql'), 'clearing logs retains statistics');
+$remaining_logs = $opts['lisun_access_logs'];
+$empty_filter = ['user' => '', 'model' => '', 'title' => '', 'from' => '', 'to' => ''];
+$scoped_left = Lisun_Manual_Share_List::logs(Lisun_Manual_Customer::get_all(), $remaining_logs, 'pre_sale', $empty_filter, $scoped_options);
+check_share(count($remaining_logs) === 2 && count($scoped_left) === 0 && Lisun_Manual_Customer::get_all()['New']['last_visit'] === current_time('mysql'), 'pre_sale log clear only removes its scope and retains statistics');

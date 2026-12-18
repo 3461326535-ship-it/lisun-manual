@@ -160,10 +160,12 @@ class Lisun_Manual_V2_Unit_Transport {
     }
 
     /**
-     * Restore a DeepL unit. Anchor-only failures are downgraded to a plain
-     * translated snapshot so one problematic glossary occurrence or lost
-     * formatting marker cannot abort the whole document. Unknown XML markers
-     * and invalid XML remain fatal because there is no safe plain-text value.
+     * Restore a DeepL unit.  Term-anchor-only failures are downgraded to a
+     * plain translated snapshot so one problematic glossary occurrence cannot
+     * abort the whole document.  A lost pair/raw format placeholder is NOT
+     * recoverable (it carries inline text/markup) and stays fatal.  Unknown
+     * XML markers and invalid XML remain fatal because there is no safe
+     * plain-text value.
      */
     public static function restore($prepared, $translated_xml) {
         $strict = self::restore_strict($prepared, $translated_xml);
@@ -346,10 +348,12 @@ class Lisun_Manual_V2_Unit_Transport {
         }
 
         // A missing term separator is recoverable: it is an internal transport
-        // aid, not visible HTML. Real formatting placeholders may also be
-        // missing in a DeepL response. In that case we deliberately keep the
-        // translated text as ordinary/degraded HTML and record the missing
-        // markers instead of aborting the entire document.
+        // aid, not visible HTML.  Every other placeholder (pair or non-empty
+        // raw) carries source markup/text.  If the provider dropped one, a
+        // "degraded" snapshot would silently lose inline text (for example
+        // the whole "world" inside <strong>world</strong>), so it must fail
+        // instead of being accepted.  Duplicated placeholders are refused too:
+        // they would emit the same source fragment twice.
         $expected_formats = [];
         foreach ((array) ($prepared['format_map'] ?? []) as $format_id => $format) {
             if (($format['kind'] ?? '') !== 'term_separator') $expected_formats[] = (string) $format_id;
@@ -360,20 +364,39 @@ class Lisun_Manual_V2_Unit_Transport {
                 $actual_formats[] = (string) $format_id;
             }
         }
-        sort($expected_formats, SORT_STRING);
-        sort($actual_formats, SORT_STRING);
-        $missing_formats = array_values(array_diff($expected_formats, $actual_formats));
-        $missing_images = array_values(array_filter($missing_formats, static function ($id) use ($prepared) {
-            return (($prepared['format_map'][$id]['kind'] ?? '') === 'image');
-        }));
-        if (!empty($missing_images)) {
+        $remaining = array_count_values($actual_formats);
+        $missing_formats = [];
+        foreach ($expected_formats as $format_id) {
+            if (!empty($remaining[$format_id])) {
+                $remaining[$format_id]--;
+            } else {
+                $missing_formats[] = $format_id;
+            }
+        }
+        $extra_formats = [];
+        foreach ($remaining as $format_id => $count) {
+            if ($count > 0) $extra_formats[] = (string) $format_id;
+        }
+        if (!empty($missing_formats) || !empty($extra_formats)) {
+            $missing_images = array_values(array_filter($missing_formats, static function ($id) use ($prepared) {
+                return (($prepared['format_map'][$id]['kind'] ?? '') === 'image');
+            }));
+            if (!empty($missing_images)) {
+                return new WP_Error(
+                    'v2_image_placeholder_missing',
+                    '翻译器丢失图片占位符，未保存当前翻译单元',
+                    ['missing_images' => $missing_images]
+                );
+            }
             return new WP_Error(
-                'v2_image_placeholder_missing',
-                '翻译器丢失图片占位符，未保存当前翻译单元',
-                ['missing_images' => $missing_images]
+                'v2_format_mismatch',
+                '翻译器丢失或重复了格式占位符，降级保存会丢失或破坏内联内容，当前翻译单元未保存',
+                [
+                    'missing_formats' => array_values($missing_formats),
+                    'extra_formats' => array_values($extra_formats),
+                ]
             );
         }
-        $extra_formats = array_values(array_diff($actual_formats, $expected_formats));
 
         $inner = self::remove_term_separator_placeholders($inner);
         $occurrences = (array) ($prepared['occurrences'] ?? []);
@@ -393,9 +416,9 @@ class Lisun_Manual_V2_Unit_Transport {
             'occurrence_signature' => $prepared['occurrence_signature'],
             'anchor_status' => 'degraded',
             'missing_occurrence_ids' => array_values(array_filter($missing_term_ids)),
-            'missing_format_ids' => $missing_formats,
-            'extra_format_ids' => $extra_formats,
-            'format_status' => empty($missing_formats) && empty($extra_formats) ? 'complete' : 'degraded',
+            'missing_format_ids' => [],
+            'extra_format_ids' => [],
+            'format_status' => 'complete',
         ];
     }
 
@@ -457,8 +480,10 @@ class Lisun_Manual_V2_Unit_Transport {
             'v2_term_anchor_missing',
             'v2_term_anchor_ambiguous',
             'v2_term_anchor_unresolved',
-            // A missing internal term separator or HTML format marker is
-            // handled by restore_degraded as ordinary translated text.
+            // Format mismatches are inspected by restore_degraded: only a
+            // missing internal term_separator is tolerated there; a lost
+            // pair/raw/image placeholder makes restore_degraded fail and the
+            // original strict WP_Error is returned.
             'v2_format_mismatch',
         ], true);
     }

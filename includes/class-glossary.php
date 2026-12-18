@@ -234,7 +234,7 @@ class Lisun_Manual_Glossary {
             if ($date_compare !== 0) return $date_compare;
             return strnatcasecmp((string) ($a['en'] ?? ''), (string) ($b['en'] ?? ''));
         });
-        wp_nonce_field('lisun_manual_post_terms', 'lisun_post_terms_nonce');
+        wp_nonce_field('lisun_manual_nonce', 'lisun_post_terms_nonce');
         ?>
         <div id="lisun-post-terms" data-post-id="<?php echo (int) $post->ID; ?>">
             <p style="margin:0 0 8px;color:#666;font-size:12px;line-height:1.45;">勾选后可保存为本篇默认术语，或只应用于下一次翻译。</p>
@@ -337,16 +337,38 @@ class Lisun_Manual_Glossary {
         }
 
         $issues = self::validate_glossary_entries($clean, $existing);
-        if (!empty($issues)) {
+        $errors = [];
+        $warnings = [];
+        foreach ($issues as $issue) {
+            // Only hard errors may block a whole-table sync. Relationship
+            // warnings (short terms, containment, shared English translation)
+            // are common in real glossaries and are advisory in the local UI;
+            // treating them as fatal made push_glossary() fail forever with
+            // HTTP 409. Keep them in the successful response so callers can
+            // still display them.
+            if (($issue['severity'] ?? 'error') === 'warning') {
+                $warnings[] = $issue;
+            } else {
+                $errors[] = $issue;
+            }
+        }
+        if (!empty($errors)) {
             return new WP_REST_Response([
-                'error' => '术语表存在需要确认或修正的项目',
-                'issues' => $issues,
+                'error' => '术语表存在需要修正的项目',
+                'issues' => $errors,
             ], 409);
         }
 
         self::save_all($clean);
 
-        return new WP_REST_Response(['total' => count($clean)], 200);
+        $response = ['total' => count($clean)];
+        if (!empty($warnings)) {
+            // Additive field: older clients that only read "total" keep
+            // working, while newer scripts can surface the advisory issues.
+            $response['warnings'] = $warnings;
+            $response['warning_count'] = count($warnings);
+        }
+        return new WP_REST_Response($response, 200);
     }
 
     /**
@@ -522,16 +544,48 @@ class Lisun_Manual_Glossary {
         }
         $changed_ids = [];
         $semantic_changed_ids = [];
+        $term_revisions = get_option('lisun_glossary_term_revisions', []);
+        $term_revisions = is_array($term_revisions) ? $term_revisions : [];
+        // Last zh/en seen for each term_id. The map survives a move to the
+        // trash, which lets a restore with the same text keep the old term
+        // revision (and therefore the old application snapshots).
+        $term_snapshots = get_option('lisun_glossary_term_snapshots', []);
+        $term_snapshots = is_array($term_snapshots) ? $term_snapshots : [];
         foreach (array_unique(array_merge(array_keys($old), array_keys($new))) as $id) {
-            if (($old[$id] ?? null) !== ($new[$id] ?? null)) {
-                $changed_ids[] = $id;
-                // 备注和导入日期属于管理信息，不应让已经翻译好的
-                // 文章重新进入术语应用；只有中文/英文术语本身变化
-                // 才会使旧的应用快照失效。
-                $old_semantic = array_slice((array) ($old[$id] ?? []), 0, 2);
-                $new_semantic = array_slice((array) ($new[$id] ?? []), 0, 2);
-                if ($old_semantic !== $new_semantic) $semantic_changed_ids[] = $id;
+            $id = (string) $id;
+            $old_semantic = array_slice((array) ($old[$id] ?? []), 0, 2);
+            $new_semantic = array_slice((array) ($new[$id] ?? []), 0, 2);
+            if (isset($new[$id]) && !isset($term_snapshots[$id])) {
+                // Seed the map for glossaries created before this option
+                // existed. For a term only present in $new the snapshot can
+                // only come from here, so an unknown history is treated as a
+                // real change below.
+                $term_snapshots[$id] = $new_semantic;
             }
+
+            if (($old[$id] ?? null) === ($new[$id] ?? null)) continue;
+            $changed_ids[] = $id;
+            // 备注和导入日期属于管理信息，不应让已经翻译好的
+            // 文章重新进入术语应用；只有中文/英文术语本身变化
+            // 才会使旧的应用快照失效。
+            if (!isset($new[$id])) {
+                // The term moved to the trash (or an import removed it). Keep
+                // its revision and snapshot: restoring the exact same term
+                // must not invalidate already-applied articles.
+                if (!isset($term_snapshots[$id]) && isset($old[$id])) {
+                    $term_snapshots[$id] = $old_semantic;
+                }
+                continue;
+            }
+            if (!isset($old[$id])) {
+                if (isset($term_revisions[$id]) && isset($term_snapshots[$id])
+                    && $term_snapshots[$id] === $new_semantic) {
+                    // Restored from the trash with unchanged zh/en: keep the
+                    // previous per-term revision.
+                    continue;
+                }
+            }
+            if ($old_semantic !== $new_semantic) $semantic_changed_ids[] = $id;
         }
 
         update_option('lisun_glossary', $entries, false);
@@ -547,16 +601,16 @@ class Lisun_Manual_Glossary {
 
             // 为每个术语保留独立版本。全局 revision 会因其他术语的
             // 备注/日期修改而变化，不能单独用它判断某个术语是否变过。
-            $term_revisions = get_option('lisun_glossary_term_revisions', []);
-            $term_revisions = is_array($term_revisions) ? $term_revisions : [];
             foreach ($semantic_changed_ids as $id) {
+                $id = (string) $id;
                 if (isset($new[$id])) {
-                    $term_revisions[(string) $id] = $revision;
-                } else {
-                    unset($term_revisions[(string) $id]);
+                    $term_revisions[$id] = $revision;
+                    $term_snapshots[$id] = array_slice((array) $new[$id], 0, 2);
                 }
+                // Removed terms deliberately keep their revision/snapshot.
             }
             update_option('lisun_glossary_term_revisions', $term_revisions, false);
+            update_option('lisun_glossary_term_snapshots', $term_snapshots, false);
         }
         if (class_exists('Lisun_Manual_V2_Schema')) {
             Lisun_Manual_V2_Schema::sync_glossary_terms($entries, $revision);
@@ -865,11 +919,24 @@ class Lisun_Manual_Glossary {
         delete_transient(self::POST_TERM_OVERRIDE_PREFIX . absint($post_id));
     }
 
+    /**
+     * The per-manual term panel is available to users who can edit that
+     * manual, not only administrators. It still needs its own object-level
+     * check because the shared nonce does not grant any permission.
+     */
+    private static function check_post_term_access() {
+        self::check_nonce_only();
+        $post_id = absint($_POST['post_id'] ?? 0);
+        if ($post_id <= 0 || get_post_type($post_id) !== 'manual'
+            || !current_user_can('edit_post', $post_id)) {
+            wp_send_json_error(['message' => '权限不足或缺少文章 ID。']);
+        }
+        return $post_id;
+    }
+
     /** AJAX: 详情页读取本篇术语配置。 */
     public static function ajax_post_term_config() {
-        self::check_nonce();
-        $post_id = absint($_POST['post_id'] ?? 0);
-        if ($post_id <= 0) wp_send_json_error(['message' => '缺少文章 ID']);
+        $post_id = self::check_post_term_access();
         wp_send_json_success([
             'enabled' => self::is_enabled(),
             'terms' => self::post_term_config($post_id),
@@ -878,20 +945,16 @@ class Lisun_Manual_Glossary {
 
     /** AJAX: 详情页保存“本篇默认术语”。 */
     public static function ajax_save_post_term_config() {
-        self::check_nonce();
-        $post_id = absint($_POST['post_id'] ?? 0);
+        $post_id = self::check_post_term_access();
         $enabled_ids = is_array($_POST['enabled_ids'] ?? null) ? $_POST['enabled_ids'] : [];
-        if ($post_id <= 0) wp_send_json_error(['message' => '缺少文章 ID']);
         self::save_post_term_selection($post_id, $enabled_ids);
         wp_send_json_success(['terms' => self::post_term_config($post_id)]);
     }
 
     /** AJAX: 详情页保存“仅本次翻译使用”的临时术语选择（不写默认配置）。 */
     public static function ajax_set_post_term_override() {
-        self::check_nonce();
-        $post_id = absint($_POST['post_id'] ?? 0);
+        $post_id = self::check_post_term_access();
         $enabled_ids = is_array($_POST['enabled_ids'] ?? null) ? $_POST['enabled_ids'] : [];
-        if ($post_id <= 0) wp_send_json_error(['message' => '缺少文章 ID']);
         self::set_post_term_override($post_id, $enabled_ids);
         wp_send_json_success([
             'message' => '已记录本次翻译的临时术语选择（不影响本篇默认配置）',
@@ -1013,11 +1076,20 @@ class Lisun_Manual_Glossary {
         // 列表按日期排序后，页面行号不再等于本地数组下标；
         // 编辑必须优先使用稳定的 term_id，避免把另一条术语当成当前术语。
         if ($term_id !== '') {
+            $found = false;
             foreach ($glossary as $stored_index => $item) {
                 if ((string) ($item['term_id'] ?? '') === $term_id) {
                     $index = (int) $stored_index;
+                    $found = true;
                     break;
                 }
+            }
+            // A term_id was sent, so the caller expects that exact term. If it
+            // is gone (deleted or replaced by a concurrent import), do not
+            // fall back to the stale page index: that number now points at
+            // another term and would silently overwrite it.
+            if (!$found) {
+                wp_send_json_error(['message' => __('术语不存在', 'lisun-manual')]);
             }
         }
 
@@ -1371,12 +1443,34 @@ class Lisun_Manual_Glossary {
     }
 
     /**
+     * Authorize the glossary export.
+     *
+     * The admin UI now submits a POST form, so the shared check_nonce() works.
+     * Keep accepting the legacy GET URL as well, but verify its nonce from
+     * $_GET explicitly (check_nonce() only looks at $_POST) and keep the same
+     * manage_options capability requirement.
+     */
+    private static function authorize_export() {
+        if (isset($_POST['_nonce'])) {
+            self::check_nonce();
+            return;
+        }
+        $nonce = isset($_GET['_nonce']) ? sanitize_text_field(wp_unslash($_GET['_nonce'])) : '';
+        if (!wp_verify_nonce($nonce, 'lisun_manual_nonce')) {
+            wp_send_json_error(['message' => __('安全验证失败', 'lisun-manual')]);
+        }
+        if (!current_user_can('manage_options')) {
+            wp_send_json_error(['message' => __('权限不足。', 'lisun-manual')]);
+        }
+    }
+
+    /**
      * AJAX: 导出
      */
     public static function ajax_export() {
-        self::check_nonce();
+        self::authorize_export();
 
-        $format = $_POST['format'] ?? 'csv';
+        $format = sanitize_key(wp_unslash($_POST['format'] ?? $_GET['format'] ?? 'csv'));
         $glossary = self::get_all();
 
         if ($format === 'json') {

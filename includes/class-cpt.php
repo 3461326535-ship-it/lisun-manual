@@ -480,7 +480,10 @@ class Lisun_Manual_CPT {
                 'type'          => $config['type'],
                 'default'       => $config['default'],
                 'auth_callback' => function () {
-                    return current_user_can('edit_posts');
+                    // Internal translation/sync metadata is not part of the
+                    // contributor-facing REST contract. Only administrators
+                    // may write it; reads for editors still happen server-side.
+                    return current_user_can('manage_options');
                 },
             ]);
         }
@@ -719,6 +722,8 @@ class Lisun_Manual_CPT {
         $videos   = json_decode(get_post_meta($post->ID, '_lisun_manual_videos', true), true) ?: [];
         $software = json_decode(get_post_meta($post->ID, '_lisun_manual_software', true), true) ?: [];
         ?>
+        <?php wp_nonce_field('lisun_manual_media_metabox', 'lisun_media_nonce'); ?>
+        <input type="hidden" name="lisun_media_metabox" value="1">
         <style>
             .lisun-media-section { margin-bottom: 16px; }
             .lisun-media-section h4 { margin: 8px 0 4px; }
@@ -819,6 +824,13 @@ class Lisun_Manual_CPT {
         if (defined('DOING_AUTOSAVE') && DOING_AUTOSAVE) return;
         if (!current_user_can('edit_post', $post_id)) return;
         if (wp_is_post_revision($post_id)) return;
+        // Quick Edit / REST / wp_update_post() 不会提交本 meta box 字段。
+        // 没有显式提交标记时直接返回，不能把缺失字段当成清空视频/软件。
+        if (empty($_POST['lisun_media_metabox'])) return;
+        if (!isset($_POST['lisun_media_nonce'])
+            || !wp_verify_nonce(sanitize_text_field(wp_unslash($_POST['lisun_media_nonce'])), 'lisun_manual_media_metabox')) {
+            return;
+        }
 
         // 视频
         $videos = [];

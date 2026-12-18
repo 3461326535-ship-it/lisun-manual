@@ -148,6 +148,9 @@ class Lisun_Manual_Translate_Log {
      * AJAX: 获取日志
      */
     public static function ajax_get_logs() {
+        if (!current_user_can('manage_options')) {
+            wp_send_json_error(['message' => __('权限不足。', 'lisun-manual')]);
+        }
         if (!wp_verify_nonce($_POST['_nonce'] ?? '', 'lisun_manual_nonce')) {
             wp_send_json_error(['message' => __('安全验证失败', 'lisun-manual')]);
         }
@@ -164,6 +167,9 @@ class Lisun_Manual_Translate_Log {
      * AJAX: 清空日志
      */
     public static function ajax_clear_logs() {
+        if (!current_user_can('manage_options')) {
+            wp_send_json_error(['message' => __('权限不足。', 'lisun-manual')]);
+        }
         if (!wp_verify_nonce($_POST['_nonce'] ?? '', 'lisun_manual_nonce')) {
             wp_send_json_error(['message' => __('安全验证失败', 'lisun-manual')]);
         }

@@ -12,6 +12,11 @@ class Lisun_Manual_V2_Unit_Extractor {
         'p', 'li', 'td', 'th', 'figcaption', 'caption', 'blockquote',
     ];
 
+    // Opaque blocks outside a translation unit are written to the skeleton
+    // byte-for-byte.  Code, script and style bytes are not prose and must
+    // never be sent to a translator or parsed as translatable markup.
+    private static $opaque_tags = ['pre', 'code', 'script', 'style'];
+
     public static function extract($html, $field = 'content', $on_progress = null) {
         $tokens = Lisun_Manual_V2_Html_Tokenizer::tokenize((string) $html);
         if (Lisun_Manual_V2_Html_Tokenizer::untokenize($tokens) !== (string) $html) {
@@ -31,6 +36,7 @@ class Lisun_Manual_V2_Unit_Extractor {
         $detached_closures = [];
         $tag_counts = [];
         $duplicates = [];
+        $opaque_stack = [];
 
         $token_total = count($tokens);
         $report_every = max(1, (int) ceil($token_total / 20));
@@ -106,6 +112,18 @@ class Lisun_Manual_V2_Unit_Extractor {
                 $path_part = $token['tag'] . '[' . $tag_counts[$count_key] . ']';
                 $path = $parent . '/' . $path_part;
 
+                if (in_array($token['tag'], self::$opaque_tags, true) && !$token['void']) {
+                    $opaque_stack[] = $token['tag'];
+                }
+                if (!empty($opaque_stack)) {
+                    // Top-level pre/code/script/style (including anything
+                    // nested inside them) is copied verbatim to the skeleton.
+                    // No translation unit is created from opaque bytes.
+                    $skeleton .= $token['raw'];
+                    if (!$token['void']) $stack[] = ['tag' => $token['tag'], 'path' => $path_part];
+                    continue;
+                }
+
                 if (in_array($token['tag'], self::$unit_tags, true) && !$token['void']) {
                     $active = [
                         'tokens' => [$token],
@@ -137,10 +155,19 @@ class Lisun_Manual_V2_Unit_Extractor {
                         break;
                     }
                 }
+                for ($i = count($opaque_stack) - 1; $i >= 0; $i--) {
+                    if ($opaque_stack[$i] === $token['tag']) {
+                        // Close the opaque block (and any unclosed opaque
+                        // descendants) so translation resumes after it.
+                        array_splice($opaque_stack, $i);
+                        break;
+                    }
+                }
                 continue;
             }
 
-            if ($token['type'] === 'text' && trim(html_entity_decode($token['raw'], ENT_QUOTES, 'UTF-8')) !== '') {
+            if ($token['type'] === 'text' && empty($opaque_stack)
+                && trim(html_entity_decode($token['raw'], ENT_QUOTES, 'UTF-8')) !== '') {
                 $unit = self::finalize_unit([$token], $field, 'root/text[' . (count($units) + 1) . ']', count($units), $duplicates);
                 $units[] = $unit;
                 $skeleton .= '<!--lisun-v2-unit:' . $unit['unit_key'] . '-->';
@@ -184,6 +211,75 @@ class Lisun_Manual_V2_Unit_Extractor {
             'wrapper_close' => '',
             'inner_html' => (string) $text,
         ];
+    }
+
+    /**
+     * Attributes that change what the reader sees (link target, media source,
+     * alternative/tooltip text) as opposed to purely presentational markup
+     * (class/style/id/width/height...).  This is an allow-list on purpose so
+     * editor-generated styling noise can never invalidate a committed
+     * translation and force a spurious retranslation.
+     */
+    private static $semantic_attributes = [
+        'href', 'src', 'alt', 'title', 'cite', 'poster', 'longdesc', 'aria-label',
+    ];
+
+    /**
+     * Order-sensitive fingerprint of semantic attributes in a document (or a
+     * unit's source HTML).  Attribute order inside one tag is normalised;
+     * purely presentational attributes are ignored.
+     *
+     * @param string $html
+     * @param array  $exclude_tags Tags whose attributes are compared elsewhere
+     *                             (the planner syncs <img> tags locally).
+     * @return string
+     */
+    public static function semantic_attribute_signature($html, $exclude_tags = []) {
+        $exclude = [];
+        foreach ((array) $exclude_tags as $tag) $exclude[strtolower((string) $tag)] = true;
+        $tokens = Lisun_Manual_V2_Html_Tokenizer::tokenize((string) $html);
+        $parts = [];
+        foreach ($tokens as $token) {
+            if (($token['type'] ?? '') !== 'start') continue;
+            $tag = strtolower((string) ($token['tag'] ?? ''));
+            if ($tag === '' || isset($exclude[$tag])) continue;
+            $attrs = self::semantic_attributes_in_tag((string) ($token['raw'] ?? ''));
+            if (empty($attrs)) continue;
+            ksort($attrs, SORT_STRING);
+            $pairs = [];
+            foreach ($attrs as $name => $value) $pairs[] = $name . '=' . $value;
+            $parts[] = $tag . '|' . implode('|', $pairs);
+        }
+        return hash('sha256', implode("\n", $parts));
+    }
+
+    /** @return array<string,string> semantic attributes found on one start tag. */
+    private static function semantic_attributes_in_tag($raw) {
+        $raw = (string) $raw;
+        if (!preg_match('/^<([a-z][a-z0-9:-]*)/i', $raw, $match)) return [];
+        $attributes = substr($raw, strlen($match[0]));
+        $attributes = preg_replace('/\s*\/?>\s*$/', '', $attributes);
+        $found = [];
+        if (preg_match_all(
+            '/([^\s=\/>"\']+)(?:\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s"\'=<>`]+)))?/s',
+            (string) $attributes,
+            $matches,
+            PREG_SET_ORDER
+        )) {
+            foreach ($matches as $attr_match) {
+                $attr_match = array_pad($attr_match, 5, '');
+                $name = strtolower((string) $attr_match[1]);
+                if ($name === '') continue;
+                $semantic = in_array($name, self::$semantic_attributes, true)
+                    || strpos($name, 'data-') === 0;
+                if (!$semantic || array_key_exists($name, $found)) continue;
+                $value = (string) $attr_match[2];
+                if ($value === '' && (string) $attr_match[3] !== '') $value = (string) $attr_match[3];
+                if ($value === '' && (string) $attr_match[4] !== '') $value = (string) $attr_match[4];
+                $found[$name] = trim(html_entity_decode($value, ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+            }
+        }
+        return $found;
     }
 
     private static function can_split_before_table($active) {

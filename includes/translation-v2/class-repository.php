@@ -52,7 +52,85 @@ class Lisun_Manual_V2_Repository {
         ];
     }
 
-    public static function save_committed_revision($source_post_id, $source_hash, $skeleton, $units, $glossary_revision, $transport_version = null) {
+    /**
+     * Cheap active-revision pointer check used just before publication.
+     * Loading the full snapshot would be wasteful while another worker may
+     * already have switched the pointer to a newer revision.
+     */
+    public static function get_active_revision_id($source_post_id) {
+        global $wpdb;
+        $documents = $wpdb->prefix . 'lisun_translation_documents';
+        return (int) $wpdb->get_var($wpdb->prepare(
+            "SELECT active_revision_id FROM {$documents} WHERE source_post_id = %d LIMIT 1",
+            (int) $source_post_id
+        ));
+    }
+
+    /** Canonical source hash shared by the runner and the repository. */
+    public static function source_hash($content, $title) {
+        return hash('sha256', (string) $content . "\nTITLE\n" . (string) $title);
+    }
+
+    /**
+     * Read the live Chinese source inside the caller's transaction.  A
+     * locking read bypasses a possibly stale in-request WP object cache and
+     * keeps the source row from being edited between this check and COMMIT.
+     *
+     * @return string|null Null when no live source can be verified.
+     */
+    private static function live_source_hash($source_post_id) {
+        global $wpdb;
+        if (is_object($wpdb) && !empty($wpdb->posts) && method_exists($wpdb, 'get_row')
+            && method_exists($wpdb, 'prepare')) {
+            $row = $wpdb->get_row($wpdb->prepare(
+                "SELECT post_content, post_title FROM {$wpdb->posts} WHERE ID = %d FOR UPDATE",
+                (int) $source_post_id
+            ), ARRAY_A);
+            if (!is_array($row)) return null;
+            return self::source_hash(
+                (string) ($row['post_content'] ?? ''),
+                (string) ($row['post_title'] ?? '')
+            );
+        }
+        if (function_exists('get_post')) {
+            if (function_exists('clean_post_cache')) clean_post_cache((int) $source_post_id);
+            $post = get_post((int) $source_post_id);
+            if ($post) {
+                return self::source_hash(
+                    (string) ($post->post_content ?? ''),
+                    (string) ($post->post_title ?? '')
+                );
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Persist a complete translation revision and switch the document's
+     * active pointer to it.
+     *
+     * The worker passes the active revision id and source hash it based its
+     * work on.  Both are re-checked under the document row lock, and the live
+     * source post is re-read under a locking read, so an old worker that
+     * finishes after the source changed (or after another worker committed a
+     * newer revision) is refused instead of overwriting the newer state.
+     * Nothing is written on conflict and the caller can safely re-run.
+     *
+     * @param int|null    $expected_revision_id Active revision id the caller
+     *                                            based its work on (0 = none).
+     *                                            Null skips this check for
+     *                                            legacy callers.
+     * @param string|null $expected_source_hash Source hash the caller based
+     *                                            its work on. A mismatch with
+     *                                            $source_hash is a conflict.
+     *                                            Null keeps legacy behaviour
+     *                                            (the live-source check still
+     *                                            runs whenever possible).
+     * @return int|WP_Error Revision id, or v2_revision_conflict /
+     *                      v2_source_changed / v2_source_conflict on a stale
+     *                      concurrent commit.
+     */
+    public static function save_committed_revision($source_post_id, $source_hash, $skeleton, $units, $glossary_revision, $transport_version = null, $expected_revision_id = null, $expected_source_hash = null) {
         global $wpdb;
         Lisun_Manual_V2_Schema::maybe_upgrade();
         $documents = $wpdb->prefix . 'lisun_translation_documents';
@@ -85,6 +163,76 @@ class Lisun_Manual_V2_Repository {
             } else {
                 $document_id = (int) $document['id'];
                 $previous_revision = (int) $document['active_revision_id'];
+            }
+
+            // Optimistic concurrency: the worker must still be looking at the
+            // active revision and the source it started from.  These checks
+            // run under the FOR UPDATE document lock, before any row is added.
+            // Source checks come first so a stale worker for an older source
+            // gets the root-cause error (v2_source_changed).
+            if ($expected_source_hash !== null && $expected_source_hash !== ''
+                && !hash_equals((string) $expected_source_hash, (string) $source_hash)) {
+                $wpdb->query('ROLLBACK');
+                return new WP_Error(
+                    'v2_source_conflict',
+                    'V2 提交的源文指纹与预期不一致，本次结果未写入，请重新翻译',
+                    [
+                        'source_post_id' => (int) $source_post_id,
+                        'expected_source_hash' => (string) $expected_source_hash,
+                        'source_hash' => (string) $source_hash,
+                        'retry' => true,
+                    ]
+                );
+            }
+            $live_source_hash = self::live_source_hash($source_post_id);
+            if ($live_source_hash !== null) {
+                if (!hash_equals($live_source_hash, (string) $source_hash)) {
+                    $wpdb->query('ROLLBACK');
+                    return new WP_Error(
+                        'v2_source_changed',
+                        '中文源文在翻译期间已变更，本次旧译文未提交，请重新翻译',
+                        [
+                            'source_post_id' => (int) $source_post_id,
+                            'source_hash' => (string) $source_hash,
+                            'live_source_hash' => $live_source_hash,
+                            'retry' => true,
+                        ]
+                    );
+                }
+            } elseif ($expected_revision_id === null && $expected_source_hash === null
+                && $previous_revision > 0) {
+                // No way to read the live source (minimal test harness or a
+                // missing posts table): fall back to refusing a commit whose
+                // source hash differs from the active revision.  A legitimate
+                // re-translation of the same source stays allowed.
+                $active_hash = (string) ($document['source_hash'] ?? '');
+                if ($active_hash !== '' && !hash_equals($active_hash, (string) $source_hash)) {
+                    $wpdb->query('ROLLBACK');
+                    return new WP_Error(
+                        'v2_source_conflict',
+                        'V2 当前活动版本的源文指纹与本次提交不一致，旧结果未覆盖，请重新翻译',
+                        [
+                            'source_post_id' => (int) $source_post_id,
+                            'active_source_hash' => $active_hash,
+                            'source_hash' => (string) $source_hash,
+                            'retry' => true,
+                        ]
+                    );
+                }
+            }
+            if ($expected_revision_id !== null
+                && (int) $expected_revision_id !== $previous_revision) {
+                $wpdb->query('ROLLBACK');
+                return new WP_Error(
+                    'v2_revision_conflict',
+                    'V2 翻译版本已被其他任务更新，本次旧结果未写入，请重新翻译',
+                    [
+                        'source_post_id' => (int) $source_post_id,
+                        'expected_revision_id' => (int) $expected_revision_id,
+                        'active_revision_id' => (int) $previous_revision,
+                        'retry' => true,
+                    ]
+                );
             }
 
             $ok = $wpdb->insert($revisions, [

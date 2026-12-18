@@ -68,8 +68,8 @@ if (!defined('ABSPATH')) {
         . ($lisun_title_lang === 'en' ? "User's Manual - LISUN" : '操作使用说明书 - LISUN');
     ?>
     <title><?php echo esc_html($lisun_page_title); ?></title>
-    <meta name="description" content="<?php echo function_exists('get_field') ? get_field('description') : ''; ?>">
-    <meta name="keywords" content="<?php echo function_exists('get_field') ? get_field('keywords') : ''; ?>">
+    <meta name="description" content="<?php echo esc_attr((string) (function_exists('get_field') ? get_field('description') : '')); ?>">
+    <meta name="keywords" content="<?php echo esc_attr((string) (function_exists('get_field') ? get_field('keywords') : '')); ?>">
     <?php /* Language-aware: the theme maps cases-s.css to en-cases-s.css on English sites via lisun_theme_css_url(); hard-coding the path gave EN pages the ZH footer/SNS styles. */ ?>
     <link rel="stylesheet" href="<?php echo esc_url( function_exists( 'lisun_theme_css_url' ) ? lisun_theme_css_url( 'cases-s.css', '20261217-manual-lang1' ) : get_template_directory_uri() . '/css/cases-s.css' ); ?>" type="text/css" media="all" />
     <script type="text/javascript" src="<?php echo esc_url(get_template_directory_uri()); ?>/js/jquery-1.9.1.min.js"></script>
