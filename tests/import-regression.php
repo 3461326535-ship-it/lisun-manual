@@ -106,6 +106,16 @@ function run_parser_section() {
     function update_post_meta($id, $key, $value) { $GLOBALS['t_side_effects']++; return true; }
     function wp_update_post($args) { $GLOBALS['t_side_effects']++; return 0; }
     function wp_upload_dir() { return ['basedir' => __DIR__, 'baseurl' => 'https://example.test/uploads']; }
+    function media_handle_sideload($file_array, $post_id = 0, $desc = null, $post_data = []) {
+        $GLOBALS['t_upload_calls'] = ($GLOBALS['t_upload_calls'] ?? 0) + 1;
+        return 999;
+    }
+    function esc_url($url) {
+        // Mirror WordPress: data: is not in wp_allowed_protocols().
+        if (stripos((string) $url, 'data:') === 0) return '';
+        return htmlspecialchars((string) $url, ENT_QUOTES, 'UTF-8');
+    }
+    function esc_attr($value) { return htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8'); }
 
     require dirname(__DIR__) . '/includes/class-import-parser.php';
 
@@ -154,6 +164,105 @@ function run_parser_section() {
         $rename->invoke($parser, ['hash' => 'abc', 'name' => 'image1.jpg'], 'LPCE-2-fig01');
         t_check($GLOBALS['t_side_effects'] === 0, 'automatic attachment rename must be disabled (no metadata/map writes)');
 
+        // Preview mode: extracted-but-unmapped images become data URIs and no
+        // upload / option / postmeta / rename helper is called.
+        $set_prop = static function ($name, $value) use ($rc, $parser) {
+            $prop = $rc->getProperty($name);
+            t_accessible($prop);
+            $prop->setValue($parser, $value);
+        };
+        $get_image_data = $rc->getMethod('get_image_data');
+        t_accessible($get_image_data);
+        $parse_image = $rc->getMethod('parse_image');
+        t_accessible($parse_image);
+
+        $GLOBALS['t_upload_calls'] = 0;
+        $GLOBALS['t_side_effects'] = 0;
+        $set_prop('preview_mode', true);
+        $set_prop('current_filepath', $tmp . '/preview.docx');
+        $set_prop('original_filename', 'Preview.docx');
+        $set_prop('image_counter', 0);
+        $set_prop('img_maps', []);
+        $set_prop('hash_to_map', []);
+        $png = "\x89PNG\r\n\x1a\n" . 'preview-only-png';
+        $set_prop('docx_images', [
+            'word/media/image1.png' => [
+                'path' => 'word/media/image1.png',
+                'name' => 'image1.png',
+                'hash' => md5($png),
+                'binary' => $png,
+            ],
+        ]);
+        $fake_image = new class {
+            public function getSource() { return 'word/media/image1.png'; }
+        };
+        $preview_data = $get_image_data->invoke($parser, $fake_image, null);
+        t_check(is_array($preview_data) && ($preview_data['attachment_id'] ?? -1) === 0,
+            'preview image must not pretend to have an attachment id');
+        t_check(strpos((string) ($preview_data['url'] ?? ''), 'data:image/png;base64,') === 0,
+            'preview extracted image must use a png data URI');
+        t_check(base64_decode(substr($preview_data['url'], strlen('data:image/png;base64,')), true) === $png,
+            'preview data URI must contain the exact extracted image bytes');
+        $preview_block = $parse_image->invoke($parser, $fake_image);
+        t_check(strpos($preview_block, 'src="data:image/png;base64,') !== false,
+            'preview block must keep the data URI even though esc_url drops data:');
+        t_check(strpos($preview_block, 'wp-image-') === false,
+            'preview block must not claim a WordPress image attachment class');
+        t_check($GLOBALS['t_upload_calls'] === 0 && $GLOBALS['t_side_effects'] === 0,
+            'preview image lookup must not upload or write options/metadata');
+
+        // An existing usable mapping still wins in preview mode.
+        $GLOBALS['t_files'][7] = $local;
+        $set_prop('hash_to_map', [
+            md5($png) => ['attachment_id' => 7, 'url' => 'https://old.test/old.jpg', 'hash' => md5($png)],
+        ]);
+        $reused = $get_image_data->invoke($parser, $fake_image, null);
+        t_check(($reused['attachment_id'] ?? 0) === 7
+            && ($reused['url'] ?? '') === 'https://example.test/wp-content/uploads/local-a.jpg',
+            'preview must reuse a usable existing mapping and its current URL');
+        t_check(strpos((string) $reused['url'], 'data:') !== 0, 'reused preview image must not be a data URI');
+        t_check($GLOBALS['t_upload_calls'] === 0 && $GLOBALS['t_side_effects'] === 0,
+            'reused preview mapping must remain read-only');
+
+        // A legacy filename-only mapping is also reused when no hash is indexed.
+        $set_prop('hash_to_map', []);
+        $set_prop('img_maps', [
+            'image1.png' => ['attachment_id' => 7, 'url' => 'https://old.test/named.png', 'hash' => ''],
+        ]);
+        $named_reuse = $get_image_data->invoke($parser, $fake_image, null);
+        t_check(($named_reuse['attachment_id'] ?? 0) === 7
+            && ($named_reuse['url'] ?? '') === 'https://example.test/wp-content/uploads/local-a.jpg',
+            'preview must reuse a usable filename-only mapping');
+        t_check($GLOBALS['t_upload_calls'] === 0 && $GLOBALS['t_side_effects'] === 0,
+            'filename-only preview reuse must remain read-only');
+
+        // MIME selection covers both the normal web formats and the docx-only ones.
+        $mime_method = $rc->getMethod('preview_image_mime_type');
+        t_accessible($mime_method);
+        foreach ([
+            ['name' => 'a.jpg', 'binary' => "\xFF\xD8\xFF\xE0test", 'expect' => 'image/jpeg'],
+            ['name' => 'a.png', 'binary' => "\x89PNG\r\n\x1atest", 'expect' => 'image/png'],
+            ['name' => 'a.webp', 'binary' => "RIFF\x00\x00\x00\x00WEBPtest", 'expect' => 'image/webp'],
+            ['name' => 'a.svg', 'binary' => '<svg></svg>', 'expect' => 'image/svg+xml'],
+            ['name' => 'a.tif', 'binary' => "II*\x00test", 'expect' => 'image/tiff'],
+        ] as $case) {
+            $mime = $mime_method->invoke($parser, $case);
+            t_check($mime === $case['expect'], 'preview data URI MIME: ' . $case['name'] . ' => ' . $mime);
+        }
+
+        // All parser invocations must carry an explicit preview flag: exactly the
+        // two preview entry points pass true; the commit paths pass false.
+        preg_match_all('/\$parser->parse\(\s*\$filepath\s*(?:,\s*(true|false)\s*)?\)/',
+            (string) file_get_contents(dirname(__DIR__) . '/includes/class-import.php'), $parse_calls, PREG_SET_ORDER);
+        t_check(count($parse_calls) === 5, 'expected five parser call sites');
+        $true_calls = 0;
+        foreach ($parse_calls as $call) {
+            t_check(isset($call[1]) && in_array($call[1], ['true', 'false'], true),
+                'every parser call site must pass an explicit preview mode');
+            if ($call[1] === 'true') $true_calls++;
+        }
+        t_check($true_calls === 2, 'only the sync and async preview entry points pass preview=true');
+
         // Source guards for ZIP hardening (ZipArchive ext is not required on this test host).
         $import_src = (string) file_get_contents(dirname(__DIR__) . '/includes/class-import.php');
         t_check(strpos($import_src, '->extractTo(') === false, 'ajax_upload_zip must not call extractTo()');
@@ -166,6 +275,8 @@ function run_parser_section() {
         echo "PASS local attachment map reuse\n";
         echo "PASS no remote probe for attachment_id=0 / missing local file\n";
         echo "PASS automatic attachment rename disabled\n";
+        echo "PASS preview images use data URIs without upload/option writes\n";
+        echo "PASS parser call sites declare preview=true / preview=false\n";
         echo "PASS ZIP/insert source guards\n";
     } finally {
         t_rmdir($tmp);
@@ -204,6 +315,7 @@ function run_import_section() {
     $GLOBALS['t_insert_calls'] = 0;
     $GLOBALS['t_insert_wp_error_arg'] = null;
     $GLOBALS['t_insert_result'] = 0;
+    $GLOBALS['t_parse_calls'] = [];
     $GLOBALS['t_posts'] = [
         6 => (object) ['ID' => 6, 'post_type' => 'manual', 'post_content' => 'old content'],
         5 => (object) ['ID' => 5, 'post_type' => 'manual', 'post_content' => 'old content'],
@@ -287,7 +399,8 @@ function run_import_section() {
     }
     // Stub parser: only used by the sync/batch failure-path tests.
     class Lisun_Manual_Import_Parser {
-        public function parse($filepath) {
+        public function parse($filepath, $preview = false) {
+            $GLOBALS['t_parse_calls'][] = ['filepath' => $filepath, 'preview' => $preview];
             return [
                 'title'             => 'Stub title',
                 'blocks'            => ['<p>Stub body</p>'],
@@ -439,10 +552,43 @@ function run_import_section() {
         t_check(!empty($after_batch['acquired']), 'batch per-file lock must be released after failure');
         $release->invoke(null, $stored, $after_batch['token']);
 
+        // Commit imports (sync + batch) must keep the non-preview parser mode.
+        t_check(count($GLOBALS['t_parse_calls']) >= 3, 'commit import paths must invoke the parser');
+        foreach ($GLOBALS['t_parse_calls'] as $parse_call) {
+            t_check($parse_call['preview'] === false, 'commit import path must pass preview=false');
+        }
+
+        // Sync preview entry point passes preview=true (stub parser records it;
+        // the sentinel JSON exception stops before any other operation).
+        $GLOBALS['t_parse_calls'] = [];
+        $_POST = ['stored_name' => $stored];
+        try {
+            Lisun_Manual_Import::ajax_parse_doc();
+        } catch (TestJsonResponse $e) {
+            // The stub JSON helper throws; recorded parser args are what matter.
+        }
+        while (ob_get_level() > 0) { ob_end_clean(); }
+        t_check(count($GLOBALS['t_parse_calls']) === 1
+            && $GLOBALS['t_parse_calls'][0]['preview'] === true,
+            'sync preview must call the parser with preview=true');
+
+        // The async preview entry point is not safely executable in-process (it
+        // ends with die()), so verify its own method body carries the true flag.
+        $async_method = new ReflectionMethod('Lisun_Manual_Import', 'ajax_parse_doc_async');
+        $source_lines = file(dirname(__DIR__) . '/includes/class-import.php');
+        $async_body = implode('', array_slice(
+            $source_lines,
+            $async_method->getStartLine() - 1,
+            $async_method->getEndLine() - $async_method->getStartLine() + 1
+        ));
+        t_check(preg_match('/\$parser->parse\(\s*\$filepath\s*,\s*true\s*\)/', $async_body) === 1,
+            'async preview entry point must call the parser with preview=true');
+
         echo "PASS private DOCX storage + legacy migration/fallback\n";
         echo "PASS import lock single winner / wrong-token safety / failure release\n";
         echo "PASS sync+batch wp_insert_post wp_error=true failure keeps source file\n";
         echo "PASS completed import record prevents duplicate insert\n";
+        echo "PASS sync preview passes preview=true; commit paths pass preview=false\n";
     } finally {
         t_rmdir($root);
     }

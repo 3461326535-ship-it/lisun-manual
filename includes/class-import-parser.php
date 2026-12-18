@@ -911,6 +911,12 @@ class Lisun_Manual_Import_Parser {
     private $image_counter = 0;
 
     /**
+     * Preview mode: extracted images are inlined as data URIs instead of
+     * uploading attachments or mutating the persistent image map.
+     */
+    private $preview_mode = false;
+
+    /**
      * 已检查过的历史图片 URL/附件可用性，避免同一批导入重复请求。
      */
     private $image_map_health = [];
@@ -1454,8 +1460,14 @@ class Lisun_Manual_Import_Parser {
         return $filepath;
     }
 
-    public function parse($filepath) {
+    /**
+     * @param string $filepath Word 文件路径
+     * @param bool   $preview  true 时严格只读：不创建附件、不改映射/元数据，
+     *                         未上传的 docx 图片以 data URI 展示。
+     */
+    public function parse($filepath, $preview = false) {
         // 步骤 0.5：初始化
+        $this->preview_mode = (bool) $preview;
         $this->current_filepath = $filepath;
         $this->image_counter = 0;
         $this->image_map_health = [];
@@ -1958,7 +1970,7 @@ class Lisun_Manual_Import_Parser {
                     if ($img_data && !empty($img_data['url'])) {
                         $result .= sprintf(
                             '<img src="%s" alt="%s" style="max-width:100%%;height:auto;">',
-                            esc_url($img_data['url']),
+                            $this->image_src_attr($img_data['url']),
                             esc_attr($img_data['name'])
                         );
                     }
@@ -2346,7 +2358,7 @@ class Lisun_Manual_Import_Parser {
         // 构建图片 HTML（保留 wp-image-{id} class 以便 WP 自动生成 srcset）
         $img_class = $image_id ? 'wp-image-' . intval($image_id) : '';
         $block_content = '<figure>';
-        $block_content .= '<img src="' . esc_url($image_url) . '" alt="' . esc_attr($image_name) . '" class="' . $img_class . '">';
+        $block_content .= '<img src="' . $this->image_src_attr($image_url) . '" alt="' . esc_attr($image_name) . '" class="' . $img_class . '">';
         $block_content .= '</figure>';
 
         return $block_content;
@@ -2426,6 +2438,23 @@ class Lisun_Manual_Import_Parser {
                     // 继续走当前二进制重新上传。
                 }
 
+                if ($this->preview_mode) {
+                    // No hash in legacy/manual mappings but the filename still
+                    // points at a readable attachment: reuse it for display.
+                    if ($image_name !== '' && isset($this->img_maps[$image_name])) {
+                        $named_map = $this->get_usable_image_map($this->img_maps[$image_name]);
+                        if ($named_map) {
+                            return [
+                                'name'          => $image_name,
+                                'url'           => $named_map['url'],
+                                'attachment_id' => $named_map['attachment_id'] ?? 0,
+                            ];
+                        }
+                    }
+                    $preview_result = $this->preview_image_result($extracted);
+                    if ($preview_result) return $preview_result;
+                }
+
                 // ========== 策略 2：直接上传提取的图片 ==========
                 $upload_result = $this->upload_extracted_image($extracted, $desired_filename);
                 if ($upload_result) {
@@ -2464,6 +2493,11 @@ class Lisun_Manual_Import_Parser {
      * @return array|null 成功返回 ['name', 'url', 'attachment_id']，失败返回 null
      */
     private function upload_extracted_image($extracted, $desired_filename = null) {
+        // Defense in depth: no preview caller may ever enter the upload path.
+        if ($this->preview_mode) {
+            return $this->preview_image_result($extracted);
+        }
+
         // 避免重复上传同一张图片：检查是否已有同哈希的映射条目
         if (!empty($extracted['hash']) && isset($this->hash_to_map[$extracted['hash']])) {
             $map = $this->get_usable_image_map($this->hash_to_map[$extracted['hash']]);
@@ -2579,6 +2613,74 @@ class Lisun_Manual_Import_Parser {
             'url'           => $url,
             'attachment_id' => $attachment_id,
         ];
+    }
+
+    /**
+     * Build an in-memory, displayable preview reference for an extracted image.
+     * The data URI is intentionally ephemeral: it is never added to img_maps,
+     * never uploaded, and no attachment/post/option metadata is written.
+     *
+     * @param array $extracted extract_docx_images() entry
+     * @return array|null ['name', 'url', 'attachment_id'] with attachment_id 0
+     */
+    private function preview_image_result($extracted) {
+        $binary = isset($extracted['binary']) ? (string) $extracted['binary'] : '';
+        if ($binary === '') return null;
+
+        $mime = $this->preview_image_mime_type($extracted);
+        $name = (string) ($extracted['name'] ?? '');
+        if ($name === '') $name = basename((string) ($extracted['path'] ?? ''));
+        if ($name === '') $name = 'image';
+        return [
+            'name'          => $name,
+            'url'           => 'data:' . $mime . ';base64,' . base64_encode($binary),
+            'attachment_id' => 0,
+        ];
+    }
+
+    /**
+     * Pick a MIME type for a preview data URI from the image bytes first
+     * (png/jpg/gif/webp/bmp), then from the original extension for formats
+     * detect_image_ext() intentionally does not handle for uploads (SVG/TIFF).
+     */
+    private function preview_image_mime_type($extracted) {
+        $name = (string) ($extracted['name'] ?? '');
+        if ($name === '') $name = (string) ($extracted['path'] ?? '');
+        $ext = strtolower(pathinfo($name, PATHINFO_EXTENSION));
+        $binary = (string) ($extracted['binary'] ?? '');
+        $detected = $this->detect_image_ext($binary, $ext !== '' ? $ext : 'jpg');
+        $head = substr($binary, 0, 12);
+        $recognized = strpos($head, "\x89PNG") === 0
+            || strpos($head, "\xFF\xD8\xFF") === 0
+            || strpos($head, 'GIF8') === 0
+            || (strpos($head, 'RIFF') === 0 && substr($head, 8, 4) === 'WEBP')
+            || strpos($head, 'BM') === 0;
+        $mimes = [
+            'jpg'  => 'image/jpeg',
+            'jpeg' => 'image/jpeg',
+            'png'  => 'image/png',
+            'gif'  => 'image/gif',
+            'webp' => 'image/webp',
+            'bmp'  => 'image/bmp',
+            'svg'  => 'image/svg+xml',
+            'tif'  => 'image/tiff',
+            'tiff' => 'image/tiff',
+        ];
+        if (!$recognized && isset($mimes[$ext])) $detected = $ext;
+        return $mimes[$detected] ?? (isset($mimes[$ext]) ? $mimes[$ext] : 'image/jpeg');
+    }
+
+    /**
+     * Escape an img src for a block. WordPress esc_url() drops the data:
+     * protocol, so preview data URIs use attribute escaping instead; ordinary
+     * attachment URLs keep the original esc_url() path.
+     */
+    private function image_src_attr($url) {
+        $url = (string) $url;
+        if (stripos($url, 'data:image/') === 0) {
+            return esc_attr($url);
+        }
+        return esc_url($url);
     }
 
     /**

@@ -1254,7 +1254,8 @@ class Lisun_Manual_Import {
         ob_start();
         try {
             $parser = new Lisun_Manual_Import_Parser();
-            $result = $parser->parse($filepath);
+            // 预览只读：不创建附件/映射；“尚未上传的提取图”由解析器内联 data URI。
+            $result = $parser->parse($filepath, true);
             ob_clean();
             wp_send_json_success($result);
         } catch (Exception $e) {
@@ -1317,7 +1318,7 @@ class Lisun_Manual_Import {
 
         try {
             $parser = new Lisun_Manual_Import_Parser();
-            $result = $parser->parse($filepath);
+            $result = $parser->parse($filepath, true);
 
             set_transient("lisun_parse_{$job_id}", [
                 'status'      => 'done',
@@ -1456,7 +1457,7 @@ class Lisun_Manual_Import {
         try {
             // 1. 解析
             $parser = new Lisun_Manual_Import_Parser();
-            $parsed = $parser->parse($filepath);
+            $parsed = $parser->parse($filepath, false);
 
             if (empty($parsed['blocks'])) {
                 throw new \Exception(__('解析结果为空', 'lisun-manual'));
@@ -1613,7 +1614,7 @@ class Lisun_Manual_Import {
         ob_start();
         try {
             $parser = new Lisun_Manual_Import_Parser();
-            $result = $parser->parse($filepath);
+            $result = $parser->parse($filepath, false);
 
             if (empty($result['blocks'])) {
                 throw new \Exception(__('解析结果为空', 'lisun-manual'));
@@ -1763,7 +1764,7 @@ class Lisun_Manual_Import {
             $lock_token = (string) $lock['token'];
 
             try {
-                $result = $parser->parse($filepath);
+                $result = $parser->parse($filepath, false);
 
                 if (empty($result['blocks'])) {
                     ob_clean();
@@ -2719,7 +2720,7 @@ class Lisun_Manual_Import {
                 'body'      => $body,
                 'timeout'   => 1,
                 'blocking'  => false,
-                'sslverify' => false,
+                'sslverify' => true,
                 'headers'   => ['Content-Type' => 'application/x-www-form-urlencoded'],
             ]);
             $fired = !is_wp_error($response);
@@ -2734,8 +2735,8 @@ class Lisun_Manual_Import {
                     CURLOPT_TIMEOUT_MS     => 500,
                     CURLOPT_RETURNTRANSFER => false,
                     CURLOPT_FRESH_CONNECT  => true,
-                    CURLOPT_SSL_VERIFYPEER => false,
-                    CURLOPT_SSL_VERIFYHOST => false,
+                    CURLOPT_SSL_VERIFYPEER => true,
+                    CURLOPT_SSL_VERIFYHOST => 2,
                     CURLOPT_HTTPHEADER     => ['Content-Type: application/x-www-form-urlencoded'],
                 ]);
                 curl_exec($ch);
