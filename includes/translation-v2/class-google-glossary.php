@@ -32,8 +32,10 @@ class Lisun_Manual_V2_Google_Glossary {
     const INCREMENTAL_LIMIT = 30;
     const POLL_ATTEMPTS     = 20;
     const POLL_DELAY        = 3;
+    const LOCK_TIMEOUT      = 30;
 
-    private static $resolved = null;
+    /** @var array<string,string> Cache keyed by terms fingerprint + config. */
+    private static $resolved = [];
 
     /** Google v3 + glossary mode? (the API-key v2 mode has no glossary) */
     public static function enabled() {
@@ -49,27 +51,66 @@ class Lisun_Manual_V2_Google_Glossary {
      */
     public static function ensure($terms) {
         if (!self::enabled()) return '';
-        if (self::$resolved !== null) return self::$resolved;
-
         $pairs = self::normalize($terms);
-        if (empty($pairs)) {
-            self::$resolved = '';
-            return '';
+        if (empty($pairs)) return '';
+        $hash = self::fingerprint($pairs);
+        $cache_key = self::cache_key($hash);
+        if (isset(self::$resolved[$cache_key])) {
+            // Only trust the cached resource while it is still the active
+            // glossary for exactly this terms fingerprint.
+            $cached = (string) self::$resolved[$cache_key];
+            if ($cached !== ''
+                && $cached === (string) get_option(self::OPT_NAME, '')
+                && $hash === (string) get_option(self::OPT_HASH, '')) {
+                return $cached;
+            }
+            unset(self::$resolved[$cache_key]);
         }
 
-        $hash = self::fingerprint($pairs);
+        $lock = self::acquire_lock();
+        if (is_wp_error($lock)) return $lock;
+        try {
+            return self::ensure_locked($pairs, $hash, $cache_key);
+        } finally {
+            self::release_lock($lock);
+        }
+    }
+
+    /**
+     * Cache key: normalised terms fingerprint + the glossary configuration it
+     * belongs to.  Two documents with different term sets must never share a
+     * cached glossary resource name.
+     */
+    private static function cache_key($hash) {
+        $config = [(string) get_option('lisun_google_mode', 'v3_glossary')];
+        if (class_exists('Lisun_Manual_Google_Auth')) {
+            foreach (['project', 'location', 'bucket'] as $part) {
+                if (method_exists('Lisun_Manual_Google_Auth', $part)) {
+                    $config[] = (string) call_user_func(['Lisun_Manual_Google_Auth', $part]);
+                }
+            }
+        }
+        return (string) $hash . '|' . hash('sha256', implode('|', $config));
+    }
+
+    /**
+     * Runs with the glossary mutex held.  The option state is re-read here
+     * (not before the lock) so a concurrent worker that just rebuilt the
+     * glossary is observed instead of being overwritten with stale state.
+     */
+    private static function ensure_locked($pairs, $hash, $cache_key) {
         $name = (string) get_option(self::OPT_NAME, '');
         $current_hash = (string) get_option(self::OPT_HASH, '');
 
         if ($name !== '' && $current_hash === $hash) {
-            self::$resolved = $name;
+            self::$resolved[$cache_key] = $name;
             return $name;
         }
 
         if ($name !== '' && $current_hash !== '') {
             $result = self::incremental_sync($name, $pairs, $hash);
             if (!is_wp_error($result)) {
-                self::$resolved = $name;
+                self::$resolved[$cache_key] = $name;
                 return $name;
             }
             self::log('Google glossary incremental refused: ' . $result->get_error_message() . ' -> rebuild');
@@ -77,10 +118,11 @@ class Lisun_Manual_V2_Google_Glossary {
 
         $rebuilt = self::rebuild($pairs, $hash);
         if (is_wp_error($rebuilt)) {
-            self::$resolved = $rebuilt;
+            // Never cache a WP_Error: a transient API failure must not poison
+            // every later document/worker sharing this PHP process.
             return $rebuilt;
         }
-        self::$resolved = $rebuilt;
+        self::$resolved[$cache_key] = $rebuilt;
         return $rebuilt;
     }
 
@@ -98,7 +140,54 @@ class Lisun_Manual_V2_Google_Glossary {
     }
 
     public static function reset_cache() {
-        self::$resolved = null;
+        self::$resolved = [];
+    }
+
+    /**
+     * Minimal cross-process mutex around glossary option state + the remote
+     * glossary lifecycle.  MySQL GET_LOCK is tied to the connection, so it is
+     * always released in a finally block (also on exceptions).
+     *
+     * @return array|WP_Error ['name' => lock name]; empty name = no lock layer.
+     */
+    private static function acquire_lock() {
+        global $wpdb;
+        if (!is_object($wpdb) || empty($wpdb->prefix) || !method_exists($wpdb, 'prepare')
+            || !method_exists($wpdb, 'get_var')) {
+            return ['name' => ''];
+        }
+        $name = self::lock_name();
+        $suppress = method_exists($wpdb, 'suppress_errors') ? $wpdb->suppress_errors(true) : null;
+        $acquired = $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, %d)', $name, self::LOCK_TIMEOUT));
+        if (method_exists($wpdb, 'suppress_errors')) $wpdb->suppress_errors($suppress);
+        if ($acquired === null || $acquired === false) {
+            // GET_LOCK unavailable on this database layer: behave like the
+            // old code (best effort) instead of breaking every translation.
+            return ['name' => ''];
+        }
+        if ((string) $acquired !== '1') {
+            return new WP_Error(
+                'google_glossary_lock_failed',
+                '无法获取 Google 术语库同步锁（可能有其他任务正在同步），请稍后重试'
+            );
+        }
+        return ['name' => $name];
+    }
+
+    private static function release_lock($handle) {
+        if (!is_array($handle) || empty($handle['name'])) return;
+        global $wpdb;
+        if (!is_object($wpdb) || !method_exists($wpdb, 'prepare') || !method_exists($wpdb, 'get_var')) return;
+        $suppress = method_exists($wpdb, 'suppress_errors') ? $wpdb->suppress_errors(true) : null;
+        $wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $handle['name']));
+        if (method_exists($wpdb, 'suppress_errors')) $wpdb->suppress_errors($suppress);
+    }
+
+    private static function lock_name() {
+        global $wpdb;
+        $scope = (defined('DB_NAME') ? (string) DB_NAME : '') . '|' . (string) ($wpdb->prefix ?? '');
+        // MySQL lock names are limited to 64 characters.
+        return 'lisun_gg_' . substr(hash('sha256', $scope), 0, 40);
     }
 
     // ------------------------------------------------------------------

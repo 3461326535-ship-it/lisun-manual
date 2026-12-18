@@ -260,6 +260,9 @@ class Lisun_Manual_Admin_Menu {
         if ($post->post_type !== 'manual') {
             return $actions;
         }
+        if (!current_user_can('manage_options')) {
+            return $actions;
+        }
 
         $post_id = $post->ID;
         $lang = get_post_meta($post_id, '_lisun_manual_lang', true) ?: 'zh';
@@ -300,6 +303,9 @@ class Lisun_Manual_Admin_Menu {
         if (empty($_GET['lisun_action']) || empty($_GET['id'])) {
             return;
         }
+        if (!current_user_can('manage_options')) {
+            wp_die(esc_html__('权限不足。', 'lisun-manual'), '', ['response' => 403]);
+        }
 
         $action = $_GET['lisun_action'];
         $post_id = intval($_GET['id']);
@@ -336,15 +342,16 @@ class Lisun_Manual_Admin_Menu {
 
         // 仅删除远程译文
         if ($action === 'delete_trans' && wp_verify_nonce($_GET['_wpnonce'] ?? '', 'lisun_delete_trans_' . $post_id)) {
-            $target_id = get_post_meta($post_id, '_lisun_manual_target_id', true);
-            if ($target_id) {
-                $result = Lisun_Manual_Sync::delete_remote($target_id, true);
+            // delete_remote() 需要远程站 post ID，不是本地英文 post 的 target_id。
+            $remote_id = get_post_meta($post_id, '_lisun_manual_remote_id', true);
+            if ($remote_id) {
+                $result = Lisun_Manual_Sync::delete_remote($remote_id, true);
                 if (is_wp_error($result)) {
                     add_action('admin_notices', function () use ($result) {
                         echo '<div class="notice notice-error"><p>' . esc_html($result->get_error_message()) . '</p></div>';
                     });
                 } else {
-                    delete_post_meta($post_id, '_lisun_manual_target_id');
+                    delete_post_meta($post_id, '_lisun_manual_remote_id');
                     update_post_meta($post_id, '_lisun_manual_sync_status', 'pending');
                     add_action('admin_notices', function () {
                         echo '<div class="notice notice-success"><p>' . __('远程站译文已删除，中文原文保留', 'lisun-manual') . '</p></div>';
@@ -438,7 +445,7 @@ class Lisun_Manual_Admin_Menu {
         ?>
         <div class="wrap">
             <h1><?php _e('系统设置', 'lisun-manual'); ?></h1>
-            <?php settings_errors('lisun_manual_settings'); ?>
+            <?php settings_errors(); ?>
             <form method="post" action="options.php">
                 <?php
                 settings_fields('lisun_manual_settings_group');
@@ -755,13 +762,13 @@ class Lisun_Manual_Admin_Menu {
         // 链路 A: tag → products → product taxonomy → subcat name（批量）
         $rows_a = $wpdb->get_results($wpdb->prepare("
             SELECT tr.object_id AS post_id, c.name AS cat_name, s.name AS subcat_name
-            FROM wp_term_relationships tr
-            JOIN wp_term_taxonomy tt ON tt.term_taxonomy_id = tr.term_taxonomy_id AND tt.taxonomy = 'post_tag'
-            JOIN wp_term_relationships ptr ON ptr.term_taxonomy_id = tt.term_taxonomy_id
-            JOIN wp_posts prod ON prod.ID = ptr.object_id AND prod.post_type = 'products'
-            JOIN wp_term_relationships pcat_tr ON pcat_tr.object_id = prod.ID
-            JOIN wp_term_taxonomy pcat_tt ON pcat_tt.term_taxonomy_id = pcat_tr.term_taxonomy_id AND pcat_tt.taxonomy = 'product'
-            JOIN wp_terms pcat_t ON pcat_t.term_id = pcat_tt.term_id
+            FROM {$wpdb->term_relationships} tr
+            JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id = tr.term_taxonomy_id AND tt.taxonomy = 'post_tag'
+            JOIN {$wpdb->term_relationships} ptr ON ptr.term_taxonomy_id = tt.term_taxonomy_id
+            JOIN {$wpdb->posts} prod ON prod.ID = ptr.object_id AND prod.post_type = 'products'
+            JOIN {$wpdb->term_relationships} pcat_tr ON pcat_tr.object_id = prod.ID
+            JOIN {$wpdb->term_taxonomy} pcat_tt ON pcat_tt.term_taxonomy_id = pcat_tr.term_taxonomy_id AND pcat_tt.taxonomy = 'product'
+            JOIN {$wpdb->terms} pcat_t ON pcat_t.term_id = pcat_tt.term_id
             JOIN {$table_subcats} s ON s.name COLLATE utf8mb4_unicode_520_ci = pcat_t.name
             JOIN {$table_cats} c ON c.id = s.cat_id
             WHERE tr.object_id IN ({$placeholders})
@@ -787,7 +794,7 @@ class Lisun_Manual_Admin_Menu {
         $placeholders_b = implode(',', array_fill(0, count($missing), '%d'));
         $rows_b = $wpdb->get_results($wpdb->prepare("
             SELECT pm.post_id, c.name AS cat_name, s.name AS subcat_name
-            FROM wp_postmeta pm
+            FROM {$wpdb->postmeta} pm
             JOIN {$table_meta} lpm ON lpm.model COLLATE utf8mb4_unicode_520_ci = pm.meta_value
             JOIN {$table_items} lpi ON lpi.product_id = lpm.product_id
             JOIN {$table_subcats} s ON s.id = lpi.subcat_id
@@ -815,16 +822,16 @@ class Lisun_Manual_Admin_Menu {
         $placeholders_c = implode(',', array_fill(0, count($still_missing), '%d'));
         $rows_c = $wpdb->get_results($wpdb->prepare("
             SELECT tr.object_id AS post_id, pcat_t.name AS subcat_name, parent_t.name AS cat_name
-            FROM wp_term_relationships tr
-            JOIN wp_term_taxonomy tt ON tt.term_taxonomy_id = tr.term_taxonomy_id AND tt.taxonomy = 'post_tag'
-            JOIN wp_terms t ON t.term_id = tt.term_id
-            JOIN wp_term_relationships ptr ON ptr.term_taxonomy_id = tt.term_taxonomy_id
-            JOIN wp_posts prod ON prod.ID = ptr.object_id AND prod.post_type = 'products'
-            JOIN wp_term_relationships pcat_tr ON pcat_tr.object_id = prod.ID
-            JOIN wp_term_taxonomy pcat_tt ON pcat_tt.term_taxonomy_id = pcat_tr.term_taxonomy_id AND pcat_tt.taxonomy = 'product'
-            JOIN wp_terms pcat_t ON pcat_t.term_id = pcat_tt.term_id
-            LEFT JOIN wp_term_taxonomy parent_tt ON parent_tt.term_id = pcat_tt.parent AND parent_tt.taxonomy = 'product'
-            LEFT JOIN wp_terms parent_t ON parent_t.term_id = parent_tt.term_id
+            FROM {$wpdb->term_relationships} tr
+            JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id = tr.term_taxonomy_id AND tt.taxonomy = 'post_tag'
+            JOIN {$wpdb->terms} t ON t.term_id = tt.term_id
+            JOIN {$wpdb->term_relationships} ptr ON ptr.term_taxonomy_id = tt.term_taxonomy_id
+            JOIN {$wpdb->posts} prod ON prod.ID = ptr.object_id AND prod.post_type = 'products'
+            JOIN {$wpdb->term_relationships} pcat_tr ON pcat_tr.object_id = prod.ID
+            JOIN {$wpdb->term_taxonomy} pcat_tt ON pcat_tt.term_taxonomy_id = pcat_tr.term_taxonomy_id AND pcat_tt.taxonomy = 'product'
+            JOIN {$wpdb->terms} pcat_t ON pcat_t.term_id = pcat_tt.term_id
+            LEFT JOIN {$wpdb->term_taxonomy} parent_tt ON parent_tt.term_id = pcat_tt.parent AND parent_tt.taxonomy = 'product'
+            LEFT JOIN {$wpdb->terms} parent_t ON parent_t.term_id = parent_tt.term_id
             WHERE tr.object_id IN ({$placeholders_c})
         ", ...$still_missing));
 
@@ -866,13 +873,13 @@ class Lisun_Manual_Admin_Menu {
         // 链路 A
         $row = $wpdb->get_row($wpdb->prepare("
             SELECT c.name AS cat_name, s.name AS subcat_name
-            FROM wp_term_relationships tr
-            JOIN wp_term_taxonomy tt ON tt.term_taxonomy_id = tr.term_taxonomy_id AND tt.taxonomy = 'post_tag'
-            JOIN wp_term_relationships ptr ON ptr.term_taxonomy_id = tt.term_taxonomy_id
-            JOIN wp_posts prod ON prod.ID = ptr.object_id AND prod.post_type = 'products'
-            JOIN wp_term_relationships pcat_tr ON pcat_tr.object_id = prod.ID
-            JOIN wp_term_taxonomy pcat_tt ON pcat_tt.term_taxonomy_id = pcat_tr.term_taxonomy_id AND pcat_tt.taxonomy = 'product'
-            JOIN wp_terms pcat_t ON pcat_t.term_id = pcat_tt.term_id
+            FROM {$wpdb->term_relationships} tr
+            JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id = tr.term_taxonomy_id AND tt.taxonomy = 'post_tag'
+            JOIN {$wpdb->term_relationships} ptr ON ptr.term_taxonomy_id = tt.term_taxonomy_id
+            JOIN {$wpdb->posts} prod ON prod.ID = ptr.object_id AND prod.post_type = 'products'
+            JOIN {$wpdb->term_relationships} pcat_tr ON pcat_tr.object_id = prod.ID
+            JOIN {$wpdb->term_taxonomy} pcat_tt ON pcat_tt.term_taxonomy_id = pcat_tr.term_taxonomy_id AND pcat_tt.taxonomy = 'product'
+            JOIN {$wpdb->terms} pcat_t ON pcat_t.term_id = pcat_tt.term_id
             JOIN {$table_subcats} s ON s.name COLLATE utf8mb4_unicode_520_ci = pcat_t.name
             JOIN {$table_cats} c ON c.id = s.cat_id
             WHERE tr.object_id = %d
@@ -887,7 +894,7 @@ class Lisun_Manual_Admin_Menu {
         // 链路 B
         $row = $wpdb->get_row($wpdb->prepare("
             SELECT c.name AS cat_name, s.name AS subcat_name
-            FROM wp_postmeta pm
+            FROM {$wpdb->postmeta} pm
             JOIN {$table_meta} lpm ON lpm.model COLLATE utf8mb4_unicode_520_ci = pm.meta_value
             JOIN {$table_items} lpi ON lpi.product_id = lpm.product_id
             JOIN {$table_subcats} s ON s.id = lpi.subcat_id
@@ -905,16 +912,16 @@ class Lisun_Manual_Admin_Menu {
         // 当产品在 lisun_product_* 表中没有记录时，直接使用 product 分类法
         $row = $wpdb->get_row($wpdb->prepare("
             SELECT pcat_t.name AS subcat_name, parent_t.name AS cat_name
-            FROM wp_term_relationships tr
-            JOIN wp_term_taxonomy tt ON tt.term_taxonomy_id = tr.term_taxonomy_id AND tt.taxonomy = 'post_tag'
-            JOIN wp_terms t ON t.term_id = tt.term_id
-            JOIN wp_term_relationships ptr ON ptr.term_taxonomy_id = tt.term_taxonomy_id
-            JOIN wp_posts prod ON prod.ID = ptr.object_id AND prod.post_type = 'products'
-            JOIN wp_term_relationships pcat_tr ON pcat_tr.object_id = prod.ID
-            JOIN wp_term_taxonomy pcat_tt ON pcat_tt.term_taxonomy_id = pcat_tr.term_taxonomy_id AND pcat_tt.taxonomy = 'product'
-            JOIN wp_terms pcat_t ON pcat_t.term_id = pcat_tt.term_id
-            LEFT JOIN wp_term_taxonomy parent_tt ON parent_tt.term_id = pcat_tt.parent AND parent_tt.taxonomy = 'product'
-            LEFT JOIN wp_terms parent_t ON parent_t.term_id = parent_tt.term_id
+            FROM {$wpdb->term_relationships} tr
+            JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id = tr.term_taxonomy_id AND tt.taxonomy = 'post_tag'
+            JOIN {$wpdb->terms} t ON t.term_id = tt.term_id
+            JOIN {$wpdb->term_relationships} ptr ON ptr.term_taxonomy_id = tt.term_taxonomy_id
+            JOIN {$wpdb->posts} prod ON prod.ID = ptr.object_id AND prod.post_type = 'products'
+            JOIN {$wpdb->term_relationships} pcat_tr ON pcat_tr.object_id = prod.ID
+            JOIN {$wpdb->term_taxonomy} pcat_tt ON pcat_tt.term_taxonomy_id = pcat_tr.term_taxonomy_id AND pcat_tt.taxonomy = 'product'
+            JOIN {$wpdb->terms} pcat_t ON pcat_t.term_id = pcat_tt.term_id
+            LEFT JOIN {$wpdb->term_taxonomy} parent_tt ON parent_tt.term_id = pcat_tt.parent AND parent_tt.taxonomy = 'product'
+            LEFT JOIN {$wpdb->terms} parent_t ON parent_t.term_id = parent_tt.term_id
             WHERE tr.object_id = %d
             LIMIT 1
         ", $post_id));

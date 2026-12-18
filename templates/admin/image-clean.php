@@ -1,7 +1,7 @@
 <div class="wrap lisun-image-clean-wrap">
     <h1><?php _e('图片清理 — 重复附件扫描与去重', 'lisun-manual'); ?></h1>
     <p class="description">
-        <?php _e('扫描媒体库中说明书相关的图片附件，按 MD5 找出重复图片。保留一份主力副本，自动更新所有说明书内容和图片映射表中的引用，删除多余的附件及物理文件，释放磁盘空间。', 'lisun-manual'); ?>
+        <?php _e('扫描媒体库中的图片附件，按 MD5 找出重复图片。优先保留被引用的副本，自动更新说明书正文和图片映射表中的引用后，才删除确认没有任何其它引用的多余副本及物理文件。仍被其它文章类型、特色图、自定义字段或站点选项引用的附件会保留不动。', 'lisun-manual'); ?>
     </p>
     <p class="description" style="color:#b32d2e;">
         <strong><?php _e('⚠ 清理操作会物理删除文件和附件记录，请确认备份后再执行。', 'lisun-manual'); ?></strong>
@@ -158,6 +158,7 @@
                         '已删除：' + r.deleted_count + ' 个重复附件\n' +
                         '释放空间：约 ' + r.freed_mb + ' MB\n' +
                         '更新引用：映射表 ' + r.updated_maps + ' 处，正文 ' + r.updated_posts + ' 处\n' +
+                        (r.skipped_count > 0 ? '保留（仍被其它位置引用）：' + r.skipped_count + ' 个\n' : '') +
                         (r.errors && r.errors.length > 0 ? '错误：' + r.errors.join('\n') : ''));
                     $('#lisun-img-scan-btn').click();
                 }
@@ -224,9 +225,9 @@
 
     function renderGroupRow(img, isKeeper) {
         var refs = [];
-        if (img.in_content) refs.push('正文引用');
+        if (img.in_content) refs.push('已引用');
         if (img.in_img_maps) refs.push('映射表');
-        if (refs.length === 0) refs.push('无引用');
+        if (refs.length === 0) refs.push('未发现引用');
         var badge = isKeeper
             ? '<span style="background:#d4edda;color:#155724;padding:1px 8px;border-radius:3px;font-size:11px;">保留</span>'
             : '<span style="background:#f8d7da;color:#721c24;padding:1px 8px;border-radius:3px;font-size:11px;">待删除</span>';

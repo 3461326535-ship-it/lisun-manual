@@ -37,6 +37,10 @@ $total_pages  = max(1, (int) ceil($total / $per_page));
 $current_page = 1;
 $items        = array_slice($glossary, 0, $per_page);
 
+// Prefetch the per-term application summary for the whole page in one batch
+// query instead of running an unbounded, JSON-heavy lookup for every row.
+$latest_apply_by_term = Lisun_Manual_Glossary_Apply::latest_for_terms(array_column($items, 'term_id'));
+
 // 当前页数据的全局索引起点（行号用）
 $start_index = 0;
 $deepl_state = Lisun_Manual_Glossary::get_deepl_status();
@@ -210,7 +214,12 @@ $deepl_status = $deepl_status_labels[$deepl_state['status'] ?? 'pending'] ?? '�
                     </td>
                     <td class="lisun-cell-import-date"><?php echo esc_html($item['import_date'] ?? (date('Y') . '/09/21')); ?></td>
                     <td class="lisun-cell-apply-status" style="font-size:12px;">
-                        <?php $latest_apply = Lisun_Manual_Glossary_Apply::latest_for_term($item['term_id'] ?? ''); ?>
+                        <?php
+                        $term_key = (string) ($item['term_id'] ?? '');
+                        $latest_apply = array_key_exists($term_key, $latest_apply_by_term)
+                            ? $latest_apply_by_term[$term_key]
+                            : Lisun_Manual_Glossary_Apply::latest_for_term($term_key);
+                        ?>
                         <?php if ($latest_apply): ?>
                             <?php
                             $latest_status_labels = ['queued' => '排队中', 'processing' => '处理中', 'done' => '已完成', 'finished_with_errors' => '部分失败', 'failed' => '失败', 'stale' => '待重新应用'];
@@ -928,7 +937,14 @@ jQuery(function ($) {
 
     // ========== 导出 ==========
     $('#lisun-export-glossary').on('click', function () {
-        window.location.href = ajaxurl + '?action=lisun_export_glossary&_nonce=' + nonce;
+        // POST 表单：admin-ajax 的 CSRF/capability 校验读取 $_POST，GET 链接
+        // 会让 nonce 为空而永远失败。仍然走浏览器原生的附件下载。
+        var $form = $('<form>', { method: 'post', action: ajaxurl, style: 'display:none;' });
+        $form.append($('<input>', { type: 'hidden', name: 'action', value: 'lisun_export_glossary' }));
+        $form.append($('<input>', { type: 'hidden', name: '_nonce', value: nonce }));
+        $form.append($('<input>', { type: 'hidden', name: 'format', value: 'csv' }));
+        $form.appendTo(document.body).submit();
+        setTimeout(function () { $form.remove(); }, 0);
     });
 
     // ========== 编辑 / 删除（委托事件，stopPropagation 防止外部 JS 冲突） ==========
@@ -2108,4 +2124,3 @@ jQuery(function ($) {
     });
 });
 </script>
-

@@ -24,6 +24,9 @@ class Lisun_Manual_Proxy_Subscription {
 
         add_action('update_option_lisun_proxy_subscription_url', [__CLASS__, 'url_changed'], 10, 3);
         add_action('add_option_lisun_proxy_subscription_url', [__CLASS__, 'url_added'], 10, 2);
+        // 自动应用只在本次请求所有设置都保存完之后才执行（见 queue_auto_apply）。
+        add_action('update_option_lisun_proxy_subscription_auto_apply', [__CLASS__, 'auto_apply_changed'], 10, 3);
+        add_action('add_option_lisun_proxy_subscription_auto_apply', [__CLASS__, 'auto_apply_added'], 10, 2);
     }
 
     public static function register_settings() {
@@ -459,23 +462,46 @@ class Lisun_Manual_Proxy_Subscription {
         wp_mail($to, $subject, $body, ['Content-Type: text/plain; charset=UTF-8']);
     }
 
+    private static $auto_apply_pending = false;
+    private static $auto_apply_hooked = false;
+
     public static function url_changed($old, $new, $option) {
         if ((string) $old === (string) $new) return;
-        self::apply_if_enabled((string) $new);
+        self::queue_auto_apply();
     }
 
     public static function url_added($option, $value) {
-        self::apply_if_enabled((string) $value);
+        self::queue_auto_apply();
     }
 
-    private static function apply_if_enabled($url) {
-        // options.php 按表单顺序保存设置；URL 字段可能先于“自动应用”字段触发更新钩子，
-        // 因此同时读取本次提交值，避免第一次勾选时拿到旧选项。
-        $posted_auto_apply = isset($_POST['lisun_proxy_subscription_auto_apply'])
-            ? (bool) intval(wp_unslash($_POST['lisun_proxy_subscription_auto_apply']))
-            : false;
-        if (!get_option('lisun_proxy_subscription_auto_apply', false) && !$posted_auto_apply) return;
-        if (trim($url) === '') return;
+    public static function auto_apply_changed($old, $new, $option) {
+        if ((bool) $new) self::queue_auto_apply();
+    }
+
+    public static function auto_apply_added($option, $value) {
+        if ((bool) $value) self::queue_auto_apply();
+    }
+
+    /**
+     * 把自动应用延迟到 shutdown：options.php 会按字段注册顺序逐个 update_option，
+     * URL 选项的钩子触发时 provider / config_path / controller / secret / auto_apply
+     * 可能都还是旧值（第一次保存时更是空值）。等本次请求的所有设置都写完后，
+     * apply_to_mihomo() 读到的才是本次提交的完整配置。static 标记保证只执行一次。
+     */
+    private static function queue_auto_apply() {
+        self::$auto_apply_pending = true;
+        if (!self::$auto_apply_hooked) {
+            self::$auto_apply_hooked = true;
+            add_action('shutdown', [__CLASS__, 'run_pending_auto_apply'], 1);
+        }
+    }
+
+    public static function run_pending_auto_apply() {
+        if (!self::$auto_apply_pending) return;
+        self::$auto_apply_pending = false;
+        if (!get_option('lisun_proxy_subscription_auto_apply', false)) return;
+        $url = trim((string) get_option('lisun_proxy_subscription_url', ''));
+        if ($url === '') return;
         self::save_apply_result(self::apply_to_mihomo($url));
     }
 
@@ -503,15 +529,67 @@ class Lisun_Manual_Proxy_Subscription {
         $updated = self::replace_provider_url($yaml, $provider, $url);
         if ($updated === false) return ['ok' => false, 'message' => '未找到 proxy-providers 下的提供商：' . $provider];
         if ($updated === $yaml) return ['ok' => true, 'message' => '配置中的订阅 URL 没有变化'];
-        if (!is_writable($path)) return ['ok' => false, 'message' => '配置文件不可写：' . $path];
 
-        $backup = $path . '.bak';
-        if (!@copy($path, $backup)) return ['ok' => false, 'message' => '无法创建配置备份：' . $backup];
-        if (@file_put_contents($path, $updated, LOCK_EX) === false) return ['ok' => false, 'message' => '无法写入配置文件'];
+        // 每次应用都留一份独立的时间戳备份，绝不覆盖上一次的 .bak 好配置。
+        $backup = '';
+        for ($i = 0; $i < 10; $i++) {
+            $candidate = $path . '.bak-' . gmdate('Ymd-His') . '-' . strtolower(wp_generate_password(6, false, false));
+            if (!file_exists($candidate)) {
+                $backup = $candidate;
+                break;
+            }
+        }
+        if ($backup === '') {
+            return ['ok' => false, 'message' => '无法创建唯一的配置备份文件名'];
+        }
+        if (!@copy($path, $backup)) {
+            return ['ok' => false, 'message' => '无法创建配置备份：' . $backup];
+        }
+
+        // 写同目录临时文件再 rename：Mihomo 永远读不到写了一半的配置。
+        if (!self::atomic_write($path, $updated)) {
+            @unlink($backup);
+            return ['ok' => false, 'message' => '无法写入配置文件（配置目录不可写？）：' . dirname($path)];
+        }
 
         $reload = self::reload_mihomo();
-        if (!$reload['ok']) return ['ok' => false, 'message' => 'URL 已写入，但 Mihomo 重载失败：' . $reload['message']];
-        return ['ok' => true, 'message' => '订阅 URL 已写入并重载 Mihomo'];
+        if (!$reload['ok']) {
+            // 重载失败：把本次写入前的配置恢复回去（原子写），并尽力让运行中的 Mihomo 也回到旧配置。
+            $restored = self::atomic_write($path, $yaml);
+            if ($restored) {
+                self::reload_mihomo();
+                return [
+                    'ok' => false,
+                    'message' => 'Mihomo 重载失败，已恢复原配置（备份：' . basename($backup) . '）：' . $reload['message'],
+                ];
+            }
+            return [
+                'ok' => false,
+                'message' => 'Mihomo 重载失败，且自动恢复原配置失败，请用备份 ' . $backup . ' 手动恢复：' . $reload['message'],
+            ];
+        }
+        return ['ok' => true, 'message' => '订阅 URL 已写入并重载 Mihomo（备份：' . basename($backup) . '）'];
+    }
+
+    /**
+     * 同目录临时文件 + rename 原子替换；尽量保留原文件权限（Mihomo 以服务用户读取）。
+     */
+    private static function atomic_write($path, $contents) {
+        $tmp = $path . '.tmp-' . getmypid() . '-' . strtolower(wp_generate_password(8, false, false));
+        $written = @file_put_contents($tmp, $contents, LOCK_EX);
+        if ($written === false || $written !== strlen($contents)) {
+            @unlink($tmp);
+            return false;
+        }
+        $perms = @fileperms($path);
+        if ($perms !== false) {
+            @chmod($tmp, $perms & 0777);
+        }
+        if (!@rename($tmp, $path)) {
+            @unlink($tmp);
+            return false;
+        }
+        return true;
     }
 
     private static function replace_provider_url($yaml, $provider, $url) {

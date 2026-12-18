@@ -6,12 +6,17 @@
  * 流程（利用 template_redirect 优先级，天然复用密码门的授权判定）：
  *   1. 浏览器点击按钮     GET /manual/slug/?lisun_pdf=1
  *      优先级 1 的 Lisun_Manual_Access_Control::access_check 先跑，未授权者只会看到登录页；
- *   2. 优先级 2（本类）：已通过密码门 -> 签发 120 秒渲染令牌并 302 回跳；
+ *   2. 优先级 2（本类）：已通过密码门 -> 签发渲染令牌（TOKEN_TTL 600 秒）并 302 回跳；
  *   3. 优先级 2（本类）：带有效令牌 -> 命中缓存或现场生成 -> 以 attachment 下发；
  *   4. chrome 渲染时带 lisun_pdf_render=1&令牌，优先级 0 校验通过后摘掉密码门，
  *      让无 cookie 的 chrome 能拿到完整页面（仅允许 127.0.0.1 本机发起）。
  *
- * 缓存：wp-content/uploads/lisun-pdf/{post_id}-{md5}.pdf，正文更新后自动重生成。
+ * 缓存：默认放在站点根目录（ABSPATH）之外的同级目录
+ *   dirname(ABSPATH)/lisun-manual-pdf-cache-<站点目录名>/
+ *   可用 wp-config.php 常量 LISUN_MANUAL_PDF_CACHE_DIR 或过滤器
+ *   lisun_manual_pdf_cache_dir 覆盖为其它 webroot 外目录。
+ *   文件名 {post_id}-{md5}-{hmac}.pdf，hmac 用站点密钥派生，无法仅凭公开信息推导。
+ *   旧版 wp-content/uploads/lisun-pdf/ 里的缓存不再被使用（不自动删除）。
  */
 
 if (!defined('ABSPATH')) {
@@ -20,7 +25,11 @@ if (!defined('ABSPATH')) {
 
 class Lisun_Manual_Pdf_Download {
 
-    const TOKEN_TTL  = 120;   // 渲染令牌有效期（秒）
+    /* 渲染令牌有效期（秒）。必须明显大于 GEN_WAIT + GEN_TIMEOUT：
+       maybe_download 在拿到全局锁后、Chrome 渲染前还会续签一次，避免排队后过期。 */
+    const TOKEN_TTL  = 600;
+    /* Chrome 单次渲染的最长执行时间（秒），与 generate() 的 set_time_limit 一致。 */
+    const GEN_TIMEOUT = 180;
     const Q_DOWNLOAD = 'lisun_pdf';
     const Q_TOKEN    = 'lisun_pdf_token';
     const Q_RENDER   = 'lisun_pdf_render';
@@ -106,10 +115,19 @@ class Lisun_Manual_Pdf_Download {
         if (!isset($_GET[self::Q_RENDER]) || !is_singular('manual')) {
             return;
         }
-        if (!self::token_valid($_GET[self::Q_TOKEN] ?? '', get_the_ID(), true)) {
+        $post_id = (int) get_the_ID();
+        $token   = (string) ($_GET[self::Q_TOKEN] ?? '');
+        if (!self::token_valid($token, $post_id, true)) {
             return;
         }
+        /* 记录“本次 Chrome 请求确实通过了令牌 + 本机校验”。generate() 只接受带此标记的
+           PDF；若令牌在排队期间失效，access_check 返回 401 页面，这里不会执行 → 不会缓存。 */
+        self::mark_render_authorized($token, $post_id);
         remove_action('template_redirect', ['Lisun_Manual_Access_Control', 'access_check'], 1);
+        // 仅供页面内容核对/排错的标记（不含令牌原文），不会出现在 PDF 正文中。
+        add_action('wp_head', static function () use ($token) {
+            echo '<meta name="lisun-pdf-render-check" content="' . esc_attr(substr(hash('sha256', $token), 0, 16)) . "\">\n";
+        }, 1);
         nocache_headers();
     }
 
@@ -119,14 +137,13 @@ class Lisun_Manual_Pdf_Download {
         if (!isset($_GET[self::Q_DOWNLOAD]) || !is_singular('manual')) {
             return;
         }
-        $post_id = get_the_ID();
+        $post_id = (int) get_the_ID();
         $token   = (string) ($_GET[self::Q_TOKEN] ?? '');
 
         if (!self::token_valid($token, $post_id, false)) {
             // 走到这里说明已通过优先级 1 的密码门 -> 放心签发令牌
             // 注意：回跳必须同时带上 lisun_pdf=1，否则第二跳会被当成普通页面渲染
-            $token = wp_generate_password(40, false, false);
-            set_transient('lisun_pdf_t_' . md5($token), ['pid' => (int) $post_id], self::TOKEN_TTL);
+            $token = self::issue_token($post_id);
             wp_safe_redirect(add_query_arg([
                 self::Q_DOWNLOAD => '1',
                 self::Q_TOKEN    => $token,
@@ -142,14 +159,64 @@ class Lisun_Manual_Pdf_Download {
                 ['response' => 503]
             );
         }
+        // 一次性令牌：成功交付后立即删除（失败时保留，同一链接可重试）。
+        self::delete_token($token);
         self::send_file($file, $post_id);
+    }
+
+    private static function token_key($token) {
+        return 'lisun_pdf_t_' . md5((string) $token);
+    }
+
+    private static function render_flag_key($token) {
+        return 'lisun_pdf_r_' . md5((string) $token);
+    }
+
+    /** 签发渲染令牌，返回原始 token 字符串。 */
+    private static function issue_token($post_id) {
+        $token = wp_generate_password(40, false, false);
+        set_transient(self::token_key($token), ['pid' => (int) $post_id], self::TOKEN_TTL);
+        return $token;
+    }
+
+    /** 续签：等待全局锁之后、真正渲染之前调用，让 Chrome 的授权请求仍然有效。 */
+    private static function renew_token($token, $post_id) {
+        if (!is_string($token) || strlen($token) < 20) {
+            return false;
+        }
+        return (bool) set_transient(self::token_key($token), ['pid' => (int) $post_id], self::TOKEN_TTL);
+    }
+
+    private static function delete_token($token) {
+        if (is_string($token) && $token !== '') {
+            delete_transient(self::token_key($token));
+        }
+    }
+
+    private static function mark_render_authorized($token, $post_id) {
+        set_transient(
+            self::render_flag_key($token),
+            ['pid' => (int) $post_id, 'at' => time()],
+            self::TOKEN_TTL
+        );
+    }
+
+    /** 读取并消费本次渲染授权标记（一次性）。 */
+    private static function consume_render_authorization($token, $post_id) {
+        if (!is_string($token) || $token === '') {
+            return false;
+        }
+        $key  = self::render_flag_key($token);
+        $flag = get_transient($key);
+        delete_transient($key);
+        return is_array($flag) && (int) ($flag['pid'] ?? 0) === (int) $post_id;
     }
 
     private static function token_valid($token, $post_id, $require_local) {
         if (!$token || strlen($token) < 20) {
             return false;
         }
-        $data = get_transient('lisun_pdf_t_' . md5($token));
+        $data = get_transient(self::token_key($token));
         if (!$data || (int) ($data['pid'] ?? 0) !== (int) $post_id) {
             return false;
         }
@@ -167,6 +234,8 @@ class Lisun_Manual_Pdf_Download {
     private static function ensure_pdf($post_id, $token) {
         $dir = self::cache_dir();
         if ($dir === '') {
+            self::$last_error = 'PDF 缓存目录不可用。请在 wp-config.php 定义 LISUN_MANUAL_PDF_CACHE_DIR，'
+                . '指向 web 根目录之外、PHP 可写且在 open_basedir 允许范围内的目录。';
             return false;
         }
         $file = self::cache_file_for($post_id);
@@ -200,6 +269,11 @@ class Lisun_Manual_Pdf_Download {
             self::$last_error = '服务器正在生成其他说明书，排队超时，请稍后重试';
             return false;
         }
+
+        /* 排队（每篇锁 + 全局锁）可能已经花掉数十秒；拿到全局锁后、Chrome 渲染前
+           续签一次令牌，保证 maybe_render_page() 看到的令牌仍然有效。
+           令牌仍由当前请求持有（前台下载链接里的 token，或 prewarm 刚签发的 token）。 */
+        self::renew_token($token, $post_id);
 
         $ok = self::generate($post_id, $token, $file);
         self::release_global_lock($global);
@@ -241,7 +315,7 @@ class Lisun_Manual_Pdf_Download {
 
         $permalink = get_permalink($post_id);
         $host      = (string) wp_parse_url(home_url(), PHP_URL_HOST);
-        $tmp       = $file . '.tmp.pdf';
+        $tmp       = $file . '.tmp.' . getmypid() . '.pdf';
         $profile   = sys_get_temp_dir() . '/lisun-chrome-' . getmypid();
         $render    = add_query_arg([self::Q_RENDER => '1', self::Q_TOKEN => $token], $permalink);
 
@@ -268,18 +342,64 @@ class Lisun_Manual_Pdf_Download {
             . ' 2>&1';
 
         if (function_exists('set_time_limit')) {
-            @set_time_limit(180);
+            @set_time_limit(self::GEN_TIMEOUT);
         }
+        // 丢弃上一次尝试遗留的“渲染已授权”标记，只接受本次 Chrome 请求写入的标记。
+        delete_transient(self::render_flag_key($token));
         exec($cmd, $out, $code);
         self::rrmdir($profile);
 
-        // 有效 PDF 至少几 KB；失败或空文件都视为生成失败
-        if ($code !== 0 || !file_exists($tmp) || filesize($tmp) < 2000) {
+        /* 关键：Chrome 是否真的拿到了通过令牌校验的说明书页面。
+           maybe_render_page() 只在“令牌有效 + 本机请求”时写入该标记；若令牌过期，
+           access_check 会返回 401 登录页，此时没有标记，绝不能把登录页当 PDF 缓存。 */
+        if (!self::consume_render_authorization($token, $post_id)) {
             @unlink($tmp);
+            self::$last_error = '渲染请求未通过令牌校验（可能返回了登录页），已放弃缓存，请重试。';
             return false;
         }
-        rename($tmp, $file);
+
+        // 有效 PDF：至少几 KB、以 %PDF- 开头且尾部有 %%EOF；失败或错误页面都视为生成失败。
+        if ($code !== 0 || !self::is_valid_pdf_file($tmp)) {
+            @unlink($tmp);
+            if (self::$last_error === '') {
+                self::$last_error = 'PDF 生成失败或返回内容不是有效 PDF。';
+            }
+            return false;
+        }
+        if (!@rename($tmp, $file)) {
+            @unlink($tmp);
+            self::$last_error = 'PDF 已生成但无法写入缓存目录。';
+            return false;
+        }
         return true;
+    }
+
+    /**
+     * 是否为结构上有效的 PDF 文件：大小、%PDF- 标头和尾部 %%EOF。
+     * 公开为静态方法，便于独立测试；真正的“页面不是登录页”由渲染授权标记保证。
+     */
+    public static function is_valid_pdf_file($file) {
+        if (!is_string($file) || $file === '' || !is_file($file)) {
+            return false;
+        }
+        $size = @filesize($file);
+        if ($size === false || $size < 2000) {
+            return false;
+        }
+        $fh = @fopen($file, 'rb');
+        if (!$fh) {
+            return false;
+        }
+        $head = (string) fread($fh, 8);
+        $tail = '';
+        if ($size > 1024 && fseek($fh, -1024, SEEK_END) === 0) {
+            $tail = (string) fread($fh, 1024);
+        }
+        fclose($fh);
+        if (strncmp($head, '%PDF-', 5) !== 0) {
+            return false;
+        }
+        return strpos($tail, '%%EOF') !== false;
     }
 
     private static function rrmdir($dir) {
@@ -349,12 +469,11 @@ class Lisun_Manual_Pdf_Download {
         $batch = array_merge($ready, array_slice(array_keys($failed), 0, $limit - count($ready)));
         foreach ($batch as $post_id) {
             // 模拟下载流程里的令牌签发：chrome 渲染时靠它（且仅限本机）摘掉密码门
-            $token = wp_generate_password(40, false, false);
-            set_transient('lisun_pdf_t_' . md5($token), ['pid' => (int) $post_id], self::TOKEN_TTL);
+            $token = self::issue_token((int) $post_id);
             try {
                 $file = self::ensure_pdf((int) $post_id, $token);
             } finally {
-                delete_transient('lisun_pdf_t_' . md5($token));
+                self::delete_token($token);
             }
             unset($failed[$post_id]);
             if ($file) {
@@ -391,29 +510,134 @@ class Lisun_Manual_Pdf_Download {
         } while (count($q->posts) === $size);
     }
 
-    /** 缓存目录（不存在则创建并写 .htaccess 拒绝直连；失败返回 ''） */
+    /**
+     * 纯函数：解析缓存目录绝对路径（不做任何 IO，便于单测）。
+     *
+     * 优先级：
+     *   1. wp-config.php 常量 LISUN_MANUAL_PDF_CACHE_DIR / 过滤器 lisun_manual_pdf_cache_dir；
+     *   2. 默认：ABSPATH 同级目录 dirname(ABSPATH)/lisun-manual-pdf-cache-<站点目录名>，
+     *      即站点 web 根目录之外（假定 WordPress 安装在站点根目录）；
+     *   3. 拿不到 ABSPATH 时退回 wp-content/uploads/lisun-pdf（旧目录，仅作兜底）。
+     *
+     * 显式配置的相对路径 / URL 会被忽略（避免把缓存写进 webroot 的相对位置）。
+     *
+     * @param string $configured        常量或过滤器给出的目录
+     * @param string $abspath           WordPress 根目录
+     * @param string $uploads_basedir   wp_upload_dir()['basedir']
+     * @return string 绝对路径；'' 表示无法确定
+     */
+    public static function resolve_cache_dir($configured, $abspath, $uploads_basedir = '') {
+        $configured = trim(str_replace('\\', '/', (string) $configured));
+        if ($configured !== '' && self::is_absolute_fs_path($configured)) {
+            return rtrim($configured, '/');
+        }
+
+        $root = rtrim(str_replace('\\', '/', (string) $abspath), '/');
+        if ($root !== '') {
+            $slug = preg_replace('/[^A-Za-z0-9._-]/', '_', basename($root));
+            if ($slug === '' || $slug === '.' || $slug === '..') {
+                $slug = 'site';
+            }
+            $parent = dirname($root);
+            if ($parent !== '' && $parent !== '.' && $parent !== $root) {
+                return $parent . '/lisun-manual-pdf-cache-' . $slug;
+            }
+        }
+
+        $uploads = rtrim(str_replace('\\', '/', (string) $uploads_basedir), '/');
+        if ($uploads !== '') {
+            return $uploads . '/lisun-pdf';
+        }
+        return '';
+    }
+
+    private static function is_absolute_fs_path($path) {
+        if ($path === '') {
+            return false;
+        }
+        return $path[0] === '/' || (bool) preg_match('#^[A-Za-z]:/#', $path);
+    }
+
+    /**
+     * 缓存目录（不存在则创建，并写 .htaccess / index.php 纵深防护）。
+     * 默认目录在 webroot 之外，Web 服务器无法直接访问；若站点显式配置到 webroot 内，
+     * 必须同时按 PDF-DOWNLOAD-DEPLOY.md 配置 Nginx/Apache 拒绝规则。
+     */
     private static function cache_dir() {
+        $configured = '';
+        if (defined('LISUN_MANUAL_PDF_CACHE_DIR')) {
+            $configured = (string) LISUN_MANUAL_PDF_CACHE_DIR;
+        }
+        // function_exists 只为兼容不加载 WordPress 的独立回归测试；WP 运行时始终存在。
+        if (function_exists('apply_filters')) {
+            $configured = (string) apply_filters('lisun_manual_pdf_cache_dir', $configured);
+        }
+
         $uploads = wp_upload_dir();
-        $dir     = trailingslashit($uploads['basedir']) . 'lisun-pdf';
-        if (!wp_mkdir_p($dir)) {
+        $basedir = is_array($uploads) && isset($uploads['basedir']) ? (string) $uploads['basedir'] : '';
+        $dir = self::resolve_cache_dir($configured, defined('ABSPATH') ? (string) ABSPATH : '', $basedir);
+        if ($dir === '' || !wp_mkdir_p($dir) || !is_dir($dir)) {
             return '';
         }
-        $ht = $dir . '/.htaccess';
-        if (!file_exists($ht)) {
-            @file_put_contents($ht, "Require all denied\nDeny from all\n");
-        }
+        self::protect_cache_dir($dir);
         return $dir;
     }
 
-    /** 某篇文章的缓存 PDF 路径（含版本号，生成逻辑变化时整体失效） */
+    /** 写入 Apache 拒绝规则与空 index.php（Nginx 需要在站点配置里 deny，见部署文档）。 */
+    private static function protect_cache_dir($dir) {
+        $ht = $dir . '/.htaccess';
+        $rules = "<IfModule mod_authz_core.c>\n    Require all denied\n</IfModule>\n"
+            . "<IfModule !mod_authz_core.c>\n    Order allow,deny\n    Deny from all\n</IfModule>\n";
+        if (!file_exists($ht) || @file_get_contents($ht) !== $rules) {
+            @file_put_contents($ht, $rules, LOCK_EX);
+        }
+        $index = $dir . '/index.php';
+        if (!file_exists($index)) {
+            @file_put_contents($index, "<?php\n// Silence is golden.\n");
+        }
+    }
+
+    /** 站点密钥：用 wp_salt('auth') 派生文件名签名；没有时退回持久化的随机密钥。 */
+    private static function cache_secret() {
+        if (function_exists('wp_salt')) {
+            $salt = (string) wp_salt('auth');
+            if ($salt !== '') {
+                return $salt;
+            }
+        }
+        foreach (['AUTH_KEY', 'AUTH_SALT', 'SECURE_AUTH_KEY'] as $const) {
+            if (defined($const) && constant($const)) {
+                return (string) constant($const);
+            }
+        }
+        $fallback = get_option('lisun_pdf_cache_secret', '');
+        if (!is_string($fallback) || $fallback === '') {
+            $fallback = wp_generate_password(64, true, true);
+            update_option('lisun_pdf_cache_secret', $fallback, false);
+        }
+        return $fallback;
+    }
+
+    /**
+     * 纯函数：缓存文件名。
+     * 前两段保持旧的 md5(public inputs) 便于排错；第三段是用站点密钥算出的 HMAC，
+     * 不知道密钥无法从 post_id/lang/home_url 推导出完整文件名。
+     * 同一 post_id/lang/home_url/密钥 下稳定不变 → 缓存可复用。
+     */
+    public static function cache_filename($post_id, $lang, $home_url, $secret) {
+        $key = md5((int) $post_id . '|' . (string) $lang . '|' . (string) $home_url . '|v' . self::CACHE_VER);
+        $sig = substr(hash_hmac('sha256', $key, (string) $secret), 0, 32);
+        return (int) $post_id . '-' . $key . '-' . $sig . '.pdf';
+    }
+
+    /** 某篇文章的缓存 PDF 路径（含版本号与不可推导的签名） */
     private static function cache_file_for($post_id) {
         $dir = self::cache_dir();
         if ($dir === '') {
             return '';
         }
         $lang = (string) get_post_meta($post_id, '_lisun_manual_lang', true);
-        $key  = md5($post_id . '|' . $lang . '|' . home_url() . '|v' . self::CACHE_VER);
-        return $dir . '/' . (int) $post_id . '-' . $key . '.pdf';
+        return $dir . '/' . self::cache_filename($post_id, $lang, home_url(), self::cache_secret());
     }
 
     /** 是否已有新鲜缓存（filemtime 不早于正文最后修改时间） */

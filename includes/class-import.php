@@ -25,6 +25,22 @@ class Lisun_Manual_Import {
      */
     const ALLOWED_DOC_EXT = ['doc', 'docx'];
 
+    /** ZIP 图片包解压前的服务端上限（防止压缩炸弹/磁盘填充）。 */
+    const MAX_ZIP_ENTRIES        = 5000;
+    const MAX_ZIP_IMAGES         = 2000;
+    const MAX_ZIP_ENTRY_BYTES    = 64 * 1024 * 1024;
+    const MAX_ZIP_TOTAL_BYTES    = 300 * 1024 * 1024;
+    const MAX_ZIP_COMPRESSION    = 50; // 单张图片解压后/压缩后大小之比上限
+
+    /** 分片上传的服务端上限。JS 默认 2MB/片，500MB 总量与原有提示一致。 */
+    const MAX_DOC_BYTES          = 500 * 1024 * 1024;
+    const MAX_CHUNK_BYTES        = 8 * 1024 * 1024;
+    const MAX_DOC_CHUNKS         = 1000;
+
+    /** 当前请求持有的导入锁（shutdown 时兜底释放，防止异常退出遗留死锁）。 */
+    private static $active_import_locks = [];
+    private static $import_lock_shutdown_registered = false;
+
     /**
      * 初始化
      */
@@ -70,6 +86,8 @@ class Lisun_Manual_Import {
         add_action('wp_ajax_lisun_batch_import', [__CLASS__, 'ajax_batch_import']);
         // AJAX: 获取导入/解析进度
         add_action('wp_ajax_lisun_import_status', [__CLASS__, 'ajax_import_status']);
+        // AJAX: 按 stored_name 查询导入任务，供异步请求超时后确认原 job（禁止盲目同步兜底）。
+        add_action('wp_ajax_lisun_import_lookup', [__CLASS__, 'ajax_import_lookup']);
         // AJAX: 在文章详情页手动生成 SEO
         add_action('wp_ajax_lisun_generate_manual_seo', [__CLASS__, 'ajax_generate_manual_seo']);
 
@@ -347,37 +365,40 @@ class Lisun_Manual_Import {
             wp_send_json_error(['message' => __('无法打开 ZIP 文件，错误码：', 'lisun-manual') . $open_result]);
         }
 
+        if ($zip->numFiles < 1 || $zip->numFiles > self::MAX_ZIP_ENTRIES) {
+            $zip->close();
+            wp_send_json_error(['message' => sprintf(__('ZIP 条目数超过上限（最多 %d 条）或为空', 'lisun-manual'), self::MAX_ZIP_ENTRIES)]);
+        }
+
         $extract_dir = LISUN_MANUAL_PATH . 'temp/' . uniqid('zip_');
-        wp_mkdir_p($extract_dir);
-        $zip->extractTo($extract_dir);
+        if (!wp_mkdir_p($extract_dir)) {
+            $zip->close();
+            wp_send_json_error(['message' => __('无法创建 ZIP 解压目录', 'lisun-manual')]);
+        }
+
+        // 只按图片白名单逐条流式解压，不再 extractTo() 整个压缩包。
+        $extracted = self::extract_zip_images($zip, $extract_dir);
         $zip->close();
+        if (empty($extracted['ok'])) {
+            self::rmdir_recursive($extract_dir);
+            wp_send_json_error(['message' => $extracted['message'] ?? __('ZIP 文件不安全或超出限制', 'lisun-manual')]);
+        }
 
         $results = [];
         $img_maps = get_option('lisun_img_maps', []);
 
-        // 遍历解压文件
-        $iterator = new RecursiveIteratorIterator(
-            new RecursiveDirectoryIterator($extract_dir, RecursiveDirectoryIterator::SKIP_DOTS)
-        );
+        foreach ($extracted['files'] as $item) {
+            $filename = $item['filename'];
+            $tmp_path = $item['path'];
 
-        foreach ($iterator as $item) {
-            if (!$item->isFile()) {
-                continue;
-            }
-
-            $ext = strtolower($item->getExtension());
-            if (!in_array($ext, self::ALLOWED_IMG_EXT)) {
-                continue;
-            }
-
-            $filename = $item->getFilename();
-            $tmp_path = $item->getPathname();
+            // 必须在 media_handle_sideload 移走临时文件之前计算哈希。
+            $file_hash = md5_file($tmp_path);
 
             $file_array = [
                 'name'     => $filename,
                 'tmp_name' => $tmp_path,
                 'error'    => 0,
-                'size'     => $item->getSize(),
+                'size'     => $item['size'],
             ];
 
             $attachment_id = media_handle_sideload($file_array, 0);
@@ -394,13 +415,11 @@ class Lisun_Manual_Import {
             $url = wp_get_attachment_url($attachment_id);
             $thumb = wp_get_attachment_image_url($attachment_id, 'thumbnail');
 
-            $file_hash = md5_file($tmp_path);
-
             $img_maps[$filename] = [
                 'attachment_id' => $attachment_id,
                 'url'           => $url,
                 'thumb'         => $thumb,
-                'hash'          => $file_hash,
+                'hash'          => $file_hash ?: '',
             ];
 
             $results[] = [
@@ -420,6 +439,160 @@ class Lisun_Manual_Import {
             'results' => $results,
             'total'   => count($img_maps),
         ]);
+    }
+
+    /**
+     * 读取 ZIP 中央目录并只提取白名单内的图片。
+     *
+     * 解压前拒绝：加密条目、符号链接、绝对路径/../ 路径、过多条目、
+     * 单文件或总解压大小超限、异常压缩比。解压时按声明大小限制实际写入字节。
+     *
+     * @param ZipArchive $zip
+     * @param string     $extract_dir
+     * @return array{ok:bool,message?:string,files?:array}
+     */
+    private static function extract_zip_images($zip, $extract_dir) {
+        $candidates = [];
+        $total_bytes = 0;
+        $image_count = 0;
+        $num_files = (int) $zip->numFiles;
+
+        for ($i = 0; $i < $num_files; $i++) {
+            $name = $zip->getNameIndex($i);
+            if (!is_string($name) || $name === '' || strpos($name, "\0") !== false) {
+                return ['ok' => false, 'message' => __('ZIP 包含无效文件名', 'lisun-manual')];
+            }
+
+            $normalized = str_replace('\\', '/', $name);
+            if (strlen($normalized) > 4096
+                || strpos($normalized, '/') === 0
+                || preg_match('#^[A-Za-z]:#', $normalized)
+                || in_array('..', explode('/', $normalized), true)) {
+                return ['ok' => false, 'message' => __('ZIP 包含不安全的路径', 'lisun-manual')];
+            }
+
+            $stat = $zip->statIndex($i);
+            if (!is_array($stat)) {
+                return ['ok' => false, 'message' => __('无法读取 ZIP 条目信息', 'lisun-manual')];
+            }
+
+            // 加密条目：优先用 isEncryption()，否则读取 stat 的 encryption_method。
+            $encrypted = false;
+            if (method_exists($zip, 'isEncryption')) {
+                $encrypted = (bool) $zip->isEncryption($i);
+            } elseif (!empty($stat['encryption_method'])) {
+                $encrypted = true;
+            }
+            if ($encrypted) {
+                return ['ok' => false, 'message' => __('ZIP 包含加密条目，已拒绝', 'lisun-manual')];
+            }
+
+            // Unix 符号链接：external attributes 高 16 位是 st_mode。
+            if (method_exists($zip, 'getExternalAttributesIndex')) {
+                $opsys = 0;
+                $attr = 0;
+                $enc = 0;
+                $has_attr = @$zip->getExternalAttributesIndex($i, $opsys, $attr, $enc);
+                if ($has_attr) {
+                    $mode = ((int) $attr >> 16) & 0170000;
+                    if ($mode === 0120000) {
+                        return ['ok' => false, 'message' => __('ZIP 包含符号链接条目，已拒绝', 'lisun-manual')];
+                    }
+                    if (!empty($enc)) {
+                        return ['ok' => false, 'message' => __('ZIP 包含加密条目，已拒绝', 'lisun-manual')];
+                    }
+                }
+            }
+
+            if (substr($normalized, -1) === '/') {
+                continue; // 目录条目
+            }
+
+            $ext = strtolower(pathinfo($normalized, PATHINFO_EXTENSION));
+            if (!in_array($ext, self::ALLOWED_IMG_EXT, true)) {
+                continue;
+            }
+
+            $size = (int) ($stat['size'] ?? 0);
+            $comp_size = (int) ($stat['comp_size'] ?? 0);
+            if ($size <= 0) {
+                continue;
+            }
+            if ($size > self::MAX_ZIP_ENTRY_BYTES) {
+                return ['ok' => false, 'message' => __('ZIP 内单张图片超过解压大小上限', 'lisun-manual')];
+            }
+            // 对 >1MB 的图片检查压缩比，阻止高压缩比压缩炸弹。
+            if ($size > 1024 * 1024
+                && ($comp_size <= 0 || ($size / $comp_size) > self::MAX_ZIP_COMPRESSION)) {
+                return ['ok' => false, 'message' => __('ZIP 内图片压缩比异常，已拒绝', 'lisun-manual')];
+            }
+            $total_bytes += $size;
+            if ($total_bytes > self::MAX_ZIP_TOTAL_BYTES) {
+                return ['ok' => false, 'message' => __('ZIP 解压后总大小超过上限', 'lisun-manual')];
+            }
+            $image_count++;
+            if ($image_count > self::MAX_ZIP_IMAGES) {
+                return ['ok' => false, 'message' => __('ZIP 内图片数量超过上限', 'lisun-manual')];
+            }
+            $candidates[] = ['index' => $i, 'name' => $name, 'size' => $size];
+        }
+
+        $files = [];
+        foreach ($candidates as $candidate) {
+            $base = sanitize_file_name(basename(str_replace('\\', '/', $candidate['name'])));
+            if ($base === '' || !in_array(strtolower(pathinfo($base, PATHINFO_EXTENSION)), self::ALLOWED_IMG_EXT, true)) {
+                continue;
+            }
+            $target = $extract_dir . '/' . $base;
+            if (file_exists($target)) {
+                // 扁平化解压时避免同名覆盖（只使用安全 basename，不保留目录层级）。
+                $base = $candidate['index'] . '-' . $base;
+                $target = $extract_dir . '/' . $base;
+            }
+
+            $in = $zip->getStream($candidate['name']);
+            if (!is_resource($in)) {
+                return ['ok' => false, 'message' => __('无法读取 ZIP 条目', 'lisun-manual')];
+            }
+            $out = @fopen($target, 'xb');
+            if (!$out) {
+                fclose($in);
+                return ['ok' => false, 'message' => __('无法写入 ZIP 临时文件', 'lisun-manual')];
+            }
+
+            $written = 0;
+            $failed = false;
+            while (!feof($in)) {
+                $buf = fread($in, 65536);
+                if ($buf === false) {
+                    $failed = true;
+                    break;
+                }
+                if ($buf === '') {
+                    continue;
+                }
+                $written += strlen($buf);
+                // 声明大小与实际解压字节数都不得超过上限。
+                if ($written > $candidate['size'] || $written > self::MAX_ZIP_ENTRY_BYTES) {
+                    $failed = true;
+                    break;
+                }
+                if (fwrite($out, $buf) === false) {
+                    $failed = true;
+                    break;
+                }
+            }
+            fclose($in);
+            fclose($out);
+
+            if ($failed || $written !== $candidate['size']) {
+                @unlink($target);
+                return ['ok' => false, 'message' => __('ZIP 条目解压大小与目录声明不一致', 'lisun-manual')];
+            }
+            $files[] = ['filename' => $base, 'path' => $target, 'size' => $written];
+        }
+
+        return ['ok' => true, 'files' => $files];
     }
 
     // ==================== 步骤 2：管理图片映射 ====================
@@ -590,11 +763,31 @@ class Lisun_Manual_Import {
         if (empty($filename) || empty($upload_id) || $chunk_index < 0 || $total_chunks <= 0) {
             wp_send_json_error(['message' => __('缺少必要参数', 'lisun-manual')]);
         }
+        if (strlen($upload_id) > 64 || !preg_match('/^[a-z0-9_-]+$/', $upload_id)) {
+            wp_send_json_error(['message' => __('upload_id 无效', 'lisun-manual')]);
+        }
+        if ($total_chunks > self::MAX_DOC_CHUNKS) {
+            wp_send_json_error([
+                'message' => sprintf(__('分片数量超过上限（最多 %d 片）', 'lisun-manual'), self::MAX_DOC_CHUNKS),
+                'code'    => 'too_many_chunks',
+            ]);
+        }
+        if ($chunk_index >= $total_chunks) {
+            wp_send_json_error(['message' => __('分片序号超出范围', 'lisun-manual')]);
+        }
 
         // 验证扩展名
         $ext = strtolower(pathinfo($filename, PATHINFO_EXTENSION));
         if (!in_array($ext, self::ALLOWED_DOC_EXT)) {
             wp_send_json_error(['message' => __('不支持的文档格式', 'lisun-manual')]);
+        }
+
+        // 已完成的 upload_id：最后一片响应丢失后客户端重试同一片时，幂等返回原结果，
+        // 不再重新拼接、重建文章或重复上传同一文件。
+        $done_key = 'lisun_chunk_done_' . $upload_id;
+        $done = get_transient($done_key);
+        if (is_array($done) && !empty($done['assembled']) && !empty($done['result'])) {
+            wp_send_json_success($done);
         }
 
         // 断点续传：跳过已有同名文件（整个文件级别）
@@ -634,33 +827,162 @@ class Lisun_Manual_Import {
             wp_send_json_error(['message' => __('分片上传失败，错误码：', 'lisun-manual') . $chunk_file['error']]);
         }
 
+        clearstatcache();
+        $actual_size = isset($chunk_file['tmp_name']) ? @filesize($chunk_file['tmp_name']) : false;
+        if ($actual_size === false || $actual_size <= 0) {
+            wp_send_json_error(['message' => __('分片为空', 'lisun-manual')]);
+        }
+        if ($actual_size > self::MAX_CHUNK_BYTES) {
+            wp_send_json_error([
+                'message' => __('单个分片超过大小上限', 'lisun-manual'),
+                'code'    => 'chunk_too_large',
+            ]);
+        }
+        if ($actual_size > self::MAX_DOC_BYTES) {
+            wp_send_json_error(['message' => __('文件超过大小上限', 'lisun-manual')]);
+        }
+
         // 清理超过 24 小时的旧临时目录
         self::cleanup_stale_chunks();
 
         // 创建分片临时目录
         $chunk_dir = LISUN_MANUAL_PATH . 'temp/chunks/' . $upload_id . '/';
         wp_mkdir_p($chunk_dir);
+        $meta_file = $chunk_dir . 'meta.json';
 
-        // 保存分片
+        // 会话级互斥锁：保护 meta、分片计数与同名分片的并发写入。
+        $session_fp = @fopen($chunk_dir . 'session.lock', 'c');
+        if (!$session_fp || !flock($session_fp, LOCK_EX)) {
+            if ($session_fp) {
+                fclose($session_fp);
+            }
+            wp_send_json_error(['message' => __('无法锁定分片会话，请稍后重试', 'lisun-manual')]);
+        }
+
+        // 没有元数据时必须从第 0 片开始，由首片固定 total_chunks 与分片大小。
+        if (!file_exists($meta_file) && $chunk_index !== 0) {
+            flock($session_fp, LOCK_UN);
+            fclose($session_fp);
+            wp_send_json_error(['message' => __('请从第一个分片开始上传', 'lisun-manual')]);
+        }
+
+        $meta = [];
+        if (file_exists($meta_file)) {
+            $meta = json_decode((string) file_get_contents($meta_file), true);
+            if (!is_array($meta)) {
+                flock($session_fp, LOCK_UN);
+                fclose($session_fp);
+                wp_send_json_error(['message' => __('分片会话元数据损坏，请重新上传', 'lisun-manual')]);
+            }
+        }
+
+        if (!empty($meta)) {
+            if ((string) ($meta['filename'] ?? '') !== $filename
+                || (int) ($meta['total_chunks'] ?? 0) !== $total_chunks) {
+                flock($session_fp, LOCK_UN);
+                fclose($session_fp);
+                wp_send_json_error(['message' => __('分片会话参数与首次请求不一致，请重新上传', 'lisun-manual')]);
+            }
+        } else {
+            // 首次请求：固定 total_chunks 与分片大小，并预估总大小上限。
+            $meta = [
+                'filename'       => $filename,
+                'total_chunks'   => $total_chunks,
+                'chunk_size'     => $actual_size,
+                'started_at'     => current_time('mysql'),
+                'started_ts'     => time(),
+                'received'       => [],
+                'received_bytes' => 0,
+            ];
+            if (((int) $actual_size) * $total_chunks > self::MAX_DOC_BYTES) {
+                flock($session_fp, LOCK_UN);
+                fclose($session_fp);
+                wp_send_json_error(['message' => __('文件总大小超过服务端上限', 'lisun-manual')]);
+            }
+        }
+
+        if (empty($meta['started_ts'])) {
+            $meta['started_ts'] = !empty($meta['started_at']) ? (int) strtotime($meta['started_at']) : time();
+        }
+
+        // 兼容旧版本（或中断升级前）只写了 meta 基础字段的会话：按磁盘上的分片恢复计数。
+        $received_map = [];
+        foreach ((array) glob($chunk_dir . 'chunk_*') as $cf) {
+            if (!preg_match('/^chunk_(\d+)$/', basename($cf), $mm)) {
+                continue;
+            }
+            $idx = (int) $mm[1];
+            if ($idx < 0 || $idx >= $total_chunks) {
+                continue;
+            }
+            $ceived = @filesize($cf);
+            if ($ceived !== false) {
+                $received_map[$idx] = (int) $ceived;
+            }
+        }
+        $meta['received'] = $received_map;
+        $meta['received_bytes'] = array_sum($received_map);
+
+        if (empty($meta['chunk_size']) || (int) $meta['chunk_size'] <= 0) {
+            $first_size = $received_map[0] ?? ($chunk_index === 0 ? $actual_size : 0);
+            if ($first_size <= 0) {
+                flock($session_fp, LOCK_UN);
+                fclose($session_fp);
+                wp_send_json_error(['message' => __('缺少首个分片，请重新上传', 'lisun-manual')]);
+            }
+            $meta['chunk_size'] = (int) $first_size;
+        }
+        $fixed_chunk_size = (int) $meta['chunk_size'];
+
+        // 分片大小必须与首片固定的大小一致；只有最后一片可以更小。
+        if ($actual_size > $fixed_chunk_size) {
+            flock($session_fp, LOCK_UN);
+            fclose($session_fp);
+            wp_send_json_error(['message' => __('分片大小超过会话固定分片大小', 'lisun-manual')]);
+        }
+        if ($chunk_index < $total_chunks - 1 && $actual_size !== $fixed_chunk_size) {
+            flock($session_fp, LOCK_UN);
+            fclose($session_fp);
+            wp_send_json_error(['message' => __('非末尾分片大小与首个分片不一致', 'lisun-manual')]);
+        }
+
         $chunk_name = 'chunk_' . str_pad($chunk_index, 5, '0', STR_PAD_LEFT);
         $chunk_path = $chunk_dir . $chunk_name;
 
-        if (!move_uploaded_file($chunk_file['tmp_name'], $chunk_path)) {
-            wp_send_json_error(['message' => __('分片保存失败', 'lisun-manual')]);
+        if (file_exists($chunk_path)) {
+            // 同一分片的幂等重试：大小一致就直接视为已收到，不重复累计。
+            $existing_size = @filesize($chunk_path);
+            if ((int) $existing_size !== (int) $actual_size) {
+                flock($session_fp, LOCK_UN);
+                fclose($session_fp);
+                wp_send_json_error(['message' => __('重复分片大小不一致', 'lisun-manual')]);
+            }
+        } else {
+            if (!move_uploaded_file($chunk_file['tmp_name'], $chunk_path)) {
+                flock($session_fp, LOCK_UN);
+                fclose($session_fp);
+                wp_send_json_error(['message' => __('分片保存失败', 'lisun-manual')]);
+            }
+            $received_map[$chunk_index] = (int) $actual_size;
         }
 
-        // 首片写入元数据文件（用于断点续传查询）
-        $meta_file = $chunk_dir . 'meta.json';
-        if (!file_exists($meta_file)) {
-            file_put_contents($meta_file, wp_json_encode([
-                'filename'     => $filename,
-                'total_chunks' => $total_chunks,
-                'started_at'   => current_time('mysql'),
-            ]));
+        $meta['received'] = $received_map;
+        $meta['received_bytes'] = array_sum($received_map);
+        if ((int) $meta['received_bytes'] > self::MAX_DOC_BYTES) {
+            @unlink($chunk_path);
+            flock($session_fp, LOCK_UN);
+            fclose($session_fp);
+            wp_send_json_error(['message' => __('累计上传大小超过上限', 'lisun-manual')]);
         }
 
-        // 统计已接收分片数
-        $received_chunks = count(glob($chunk_dir . 'chunk_*'));
+        // 持久化本会话的 total_chunks / 累计大小 / 已有分片。
+        file_put_contents($meta_file, wp_json_encode($meta), LOCK_EX);
+
+        $received_chunks = count($received_map);
+
+        // 释放会话锁，后续可能需要进入原子拼接。
+        flock($session_fp, LOCK_UN);
+        fclose($session_fp);
 
         // 尚未收齐，继续等待
         if ($received_chunks < $total_chunks) {
@@ -668,6 +990,7 @@ class Lisun_Manual_Import {
                 'assembled'       => false,
                 'received_chunks' => $received_chunks,
                 'total_chunks'    => $total_chunks,
+                'received_bytes'  => (int) $meta['received_bytes'],
             ]);
         }
 
@@ -675,7 +998,7 @@ class Lisun_Manual_Import {
         $lock_file = $chunk_dir . 'assembling.lock';
         $lock_fp = @fopen($lock_file, 'x'); // 'x' = 排他创建，已存在则失败
         if (!$lock_fp) {
-            // 另一请求正在拼接，返回"继续等待"让客户端一会重试
+            // 另一请求正在拼接，返回"继续等待"，客户端会重发最后一片（服务端幂等）。
             wp_send_json_success([
                 'assembled'       => false,
                 'received_chunks' => $received_chunks,
@@ -696,37 +1019,49 @@ class Lisun_Manual_Import {
             wp_send_json_error(['message' => __('无法创建目标文件', 'lisun-manual')]);
         }
 
+        $total_written = 0;
+        $assemble_error = '';
         for ($i = 0; $i < $total_chunks; $i++) {
             $chunk_path_i = $chunk_dir . 'chunk_' . str_pad($i, 5, '0', STR_PAD_LEFT);
             if (!file_exists($chunk_path_i)) {
-                fclose($out_fp);
-                @unlink($stored_path);
-                fclose($lock_fp);
-                @unlink($lock_file);
-                wp_send_json_error(['message' => __('缺少分片 ', 'lisun-manual') . $i]);
+                $assemble_error = __('缺少分片 ', 'lisun-manual') . $i;
+                break;
             }
             $in_fp = fopen($chunk_path_i, 'rb');
             if (!$in_fp) {
-                fclose($out_fp);
-                @unlink($stored_path);
-                fclose($lock_fp);
-                @unlink($lock_file);
-                wp_send_json_error(['message' => __('无法读取分片 ', 'lisun-manual') . $i]);
+                $assemble_error = __('无法读取分片 ', 'lisun-manual') . $i;
+                break;
             }
             while (!feof($in_fp)) {
-                fwrite($out_fp, fread($in_fp, 8192));
+                $buf = fread($in_fp, 65536);
+                if ($buf === false) {
+                    $assemble_error = __('读取分片失败', 'lisun-manual');
+                    break 2;
+                }
+                if ($buf === '') {
+                    continue;
+                }
+                $total_written += strlen($buf);
+                if ($total_written > self::MAX_DOC_BYTES) {
+                    $assemble_error = __('拼接后文件超过大小上限', 'lisun-manual');
+                    fclose($in_fp);
+                    break 2;
+                }
+                if (fwrite($out_fp, $buf) === false) {
+                    $assemble_error = __('写入目标文件失败', 'lisun-manual');
+                    fclose($in_fp);
+                    break 2;
+                }
             }
             fclose($in_fp);
         }
         fclose($out_fp);
 
-        // 验证拼接结果
-        if (filesize($stored_path) === 0) {
+        if ($assemble_error !== '' || $total_written === 0) {
             @unlink($stored_path);
-            self::rmdir_recursive($chunk_dir);
             fclose($lock_fp);
             @unlink($lock_file);
-            wp_send_json_error(['message' => __('拼接后文件为空', 'lisun-manual')]);
+            wp_send_json_error(['message' => $assemble_error !== '' ? $assemble_error : __('拼接后文件为空', 'lisun-manual')]);
         }
 
         // 记录到 option
@@ -740,16 +1075,20 @@ class Lisun_Manual_Import {
         $uploaded_docs[$stored_name] = $doc_info;
         update_option('lisun_uploaded_docs', $uploaded_docs);
 
-        // 清理分片临时目录（含锁文件）
-        fclose($lock_fp);
-        self::rmdir_recursive($chunk_dir);
-
-        wp_send_json_success([
+        $response = [
             'assembled'       => true,
             'received_chunks' => $total_chunks,
             'total_chunks'    => $total_chunks,
             'result'          => array_merge($doc_info, ['status' => 'success']),
-        ]);
+        ];
+        // 保留 24 小时的完成记录：最后一片响应丢失时重试可直接拿到同一结果。
+        set_transient($done_key, $response, DAY_IN_SECONDS);
+
+        // 清理分片临时目录（含锁文件）
+        fclose($lock_fp);
+        self::rmdir_recursive($chunk_dir);
+
+        wp_send_json_success($response);
     }
 
     /**
@@ -761,6 +1100,19 @@ class Lisun_Manual_Import {
         $upload_id = sanitize_key($_POST['upload_id'] ?? '');
         if (empty($upload_id)) {
             wp_send_json_error(['message' => __('缺少 upload_id', 'lisun-manual')]);
+        }
+
+        // 已完成的会话保留 24h 结果，供断点续传/状态查询幂等返回。
+        $done = get_transient('lisun_chunk_done_' . $upload_id);
+        if (is_array($done) && !empty($done['assembled']) && !empty($done['result'])) {
+            $done_total = max(1, (int) ($done['total_chunks'] ?? 1));
+            wp_send_json_success([
+                'assembled'        => true,
+                'result'           => $done['result'],
+                'received_indexes' => range(0, $done_total - 1),
+                'total_chunks'     => $done_total,
+                'filename'         => $done['result']['filename'] ?? '',
+            ]);
         }
 
         $chunk_dir = LISUN_MANUAL_PATH . 'temp/chunks/' . $upload_id . '/';
@@ -1038,7 +1390,44 @@ class Lisun_Manual_Import {
             wp_send_json_error(['message' => __('解析器不可用', 'lisun-manual')]);
         }
 
+        // 同一 stored_name 已成功导入：24h 内重复点击直接返回原 job/结果，不再新建文章。
+        $done = self::get_import_done($stored_name);
+        if ($done) {
+            $done_job_id = (string) ($done['job_id'] ?? '');
+            if ($done_job_id !== '' && !empty($done['job']) && is_array($done['job'])) {
+                set_transient("lisun_import_{$done_job_id}", $done['job'], DAY_IN_SECONDS);
+            }
+            wp_send_json_success([
+                'job_id'   => $done_job_id,
+                'status'   => 'imported',
+                'existing' => true,
+                'result'   => $done['result'] ?? ($done['job'] ?? null),
+            ]);
+        }
+
         $job_id = uniqid('import_', true);
+        $lock = self::acquire_import_lock($stored_name, $job_id);
+        if (empty($lock['acquired'])) {
+            $holder = is_array($lock['holder'] ?? null) ? $lock['holder'] : [];
+            $holder_job_id = (string) ($holder['job_id'] ?? '');
+            if ($holder_job_id !== '') {
+                $holder_job = get_transient("lisun_import_{$holder_job_id}");
+                if (is_array($holder_job)) {
+                    // 已有同一文件的处理中任务：返回原 job_id 让前端继续轮询它，而不是再开一个。
+                    wp_send_json_success([
+                        'job_id'   => $holder_job_id,
+                        'status'   => $holder_job['status'] ?? 'processing',
+                        'existing' => true,
+                    ]);
+                }
+            }
+            wp_send_json_error([
+                'message' => __('该文件正在导入中，请稍后刷新列表确认结果，不要重复提交。', 'lisun-manual'),
+                'code'    => 'import_in_progress',
+            ]);
+        }
+        self::set_import_active($stored_name, $job_id);
+
         set_transient("lisun_import_{$job_id}", [
             'status'      => 'processing',
             'started_at'  => current_time('mysql'),
@@ -1070,12 +1459,7 @@ class Lisun_Manual_Import {
             $parsed = $parser->parse($filepath);
 
             if (empty($parsed['blocks'])) {
-                set_transient("lisun_import_{$job_id}", [
-                    'status'      => 'error',
-                    'message'     => __('解析结果为空', 'lisun-manual'),
-                    'finished_at' => current_time('mysql'),
-                ], 600);
-                die();
+                throw new \Exception(__('解析结果为空', 'lisun-manual'));
             }
 
             // 2. 组装内容
@@ -1111,8 +1495,10 @@ class Lisun_Manual_Import {
                 ],
                 ], true);
             }
-            if (is_wp_error($post_id)) {
-                throw new \Exception($post_id->get_error_message());
+            if (is_wp_error($post_id) || !$post_id) {
+                throw new \Exception(
+                    is_wp_error($post_id) ? $post_id->get_error_message() : __('创建文章失败（未返回文章 ID）', 'lisun-manual')
+                );
             }
 
             if ($replace_id) update_post_meta($post_id, '_lisun_manual_replace_after_hash', hash('sha256', get_post_field('post_content', $post_id)));
@@ -1140,15 +1526,18 @@ class Lisun_Manual_Import {
             }
 
             // 5. 中文导入完成 → 立即通知前端（翻译在后台并行，不阻塞）
-            set_transient("lisun_import_{$job_id}", [
+            $job_result = [
                 'status'       => 'imported',
                 'post_id'      => $post_id,
                 'post_title'   => $post_title,
                 'replaced'     => (bool) $replace_id,
                 'post_url'     => get_edit_post_link($post_id, 'raw'),
+                'edit_url'     => get_edit_post_link($post_id, 'raw'),
                 'translating'  => Lisun_Manual_Translate::is_configured(),
                 'finished_at'  => current_time('mysql'),
-            ], 600);
+            ];
+            set_transient("lisun_import_{$job_id}", $job_result, DAY_IN_SECONDS);
+            self::remember_import_done($stored_name, $job_id, $job_result, $job_result);
 
             // 6. 清理上传记录
             if (isset($uploaded_docs[$stored_name])) {
@@ -1166,12 +1555,17 @@ class Lisun_Manual_Import {
                 'message'     => $e->getMessage(),
                 'finished_at' => current_time('mysql'),
             ], 600);
+            self::clear_import_active($stored_name, $job_id);
         } catch (\Throwable $e) {
             set_transient("lisun_import_{$job_id}", [
                 'status'      => 'error',
                 'message'     => 'Import error: ' . $e->getMessage(),
                 'finished_at' => current_time('mysql'),
             ], 600);
+            self::clear_import_active($stored_name, $job_id);
+        } finally {
+            // 无论成功、失败、被 kill 的 WP_Error 还是致命错误（shutdown 兜底）都最终释放。
+            self::release_import_lock($stored_name, $lock['token']);
         }
 
         die();
@@ -1204,14 +1598,25 @@ class Lisun_Manual_Import {
             wp_send_json_error(['message' => __('解析器不可用', 'lisun-manual')]);
         }
 
+        $done = self::get_import_done($stored_name);
+        if ($done) {
+            wp_send_json_success($done['result']);
+        }
+        $lock = self::acquire_import_lock($stored_name);
+        if (empty($lock['acquired'])) {
+            wp_send_json_error([
+                'message' => __('该文件正在导入中，请稍后刷新列表确认结果，不要重复提交。', 'lisun-manual'),
+                'code'    => 'import_in_progress',
+            ]);
+        }
+
         ob_start();
         try {
             $parser = new Lisun_Manual_Import_Parser();
             $result = $parser->parse($filepath);
 
             if (empty($result['blocks'])) {
-                ob_clean();
-                wp_send_json_error(['message' => __('解析结果为空', 'lisun-manual')]);
+                throw new \Exception(__('解析结果为空', 'lisun-manual'));
             }
 
             // 组装 Gutenberg 内容
@@ -1238,11 +1643,12 @@ class Lisun_Manual_Import {
                     '_lisun_manual_lang'        => 'zh',
                     '_lisun_manual_sync_status' => 'pending',
                 ],
-            ]);
+            ], true);
 
-            if (is_wp_error($post_id)) {
-                ob_clean();
-                wp_send_json_error(['message' => $post_id->get_error_message()]);
+            if (is_wp_error($post_id) || !$post_id) {
+                throw new \Exception(
+                    is_wp_error($post_id) ? $post_id->get_error_message() : __('创建文章失败（未返回文章 ID）', 'lisun-manual')
+                );
             }
 
             // 保存原始 .docx 备份（翻译管线用）
@@ -1269,16 +1675,24 @@ class Lisun_Manual_Import {
             unset($uploaded_docs[$stored_name]);
             update_option('lisun_uploaded_docs', $uploaded_docs);
 
-            ob_clean();
-            wp_send_json_success([
+            $result_payload = [
                 'post_id'    => $post_id,
+                'post_title' => $post_title,
+                'post_url'   => get_edit_post_link($post_id, 'raw'),
                 'edit_url'   => get_edit_post_link($post_id, 'raw'),
                 'view_url'   => get_permalink($post_id),
-            ]);
+            ];
+            self::remember_import_done($stored_name, 'import_sync_' . uniqid('', true), $result_payload);
+
+            ob_clean();
+            self::release_import_lock($stored_name, $lock['token']);
+            wp_send_json_success($result_payload);
         } catch (\Exception $e) {
+            self::release_import_lock($stored_name, $lock['token']);
             ob_clean();
             wp_send_json_error(['message' => $e->getMessage()]);
         } catch (\Throwable $e) {
+            self::release_import_lock($stored_name, $lock['token']);
             ob_clean();
             wp_send_json_error(['message' => 'Import error: ' . $e->getMessage()]);
         }
@@ -1322,6 +1736,32 @@ class Lisun_Manual_Import {
                 continue;
             }
 
+            // 已成功导入过（24h 内）：直接返回原结果，不再次 insert。
+            $done = self::get_import_done($stored_name);
+            if ($done) {
+                $dup = is_array($done['result']) ? $done['result'] : [];
+                $dup['stored_name'] = $stored_name;
+                $dup['success'] = true;
+                if (empty($dup['title']) && !empty($dup['post_title'])) {
+                    $dup['title'] = $dup['post_title'];
+                }
+                $results[] = $dup;
+                continue;
+            }
+
+            // 逐文件服务端锁：出现同一文件的另一个导入请求（同步/异步/批量/重复点击）时拒绝。
+            $lock = self::acquire_import_lock($stored_name);
+            if (empty($lock['acquired'])) {
+                $results[] = [
+                    'stored_name' => $stored_name,
+                    'success'     => false,
+                    'message'     => '该文件正在导入中，请稍后刷新列表确认结果，不要重复提交。',
+                    'code'        => 'import_in_progress',
+                ];
+                continue;
+            }
+            $lock_token = (string) $lock['token'];
+
             try {
                 $result = $parser->parse($filepath);
 
@@ -1353,11 +1793,17 @@ class Lisun_Manual_Import {
                         '_lisun_manual_lang'        => 'zh',
                         '_lisun_manual_sync_status' => 'pending',
                     ],
-                ]);
+                ], true);
 
-                if (is_wp_error($post_id)) {
+                if (is_wp_error($post_id) || !$post_id) {
                     ob_clean();
-                    $results[] = ['stored_name' => $stored_name, 'success' => false, 'message' => $post_id->get_error_message()];
+                    $results[] = [
+                        'stored_name' => $stored_name,
+                        'success'     => false,
+                        'message'     => is_wp_error($post_id)
+                            ? $post_id->get_error_message()
+                            : __('创建文章失败（未返回文章 ID）', 'lisun-manual'),
+                    ];
                     continue;
                 }
 
@@ -1383,7 +1829,7 @@ class Lisun_Manual_Import {
                 unset($uploaded_docs[$stored_name]);
 
                 ob_clean();
-                $results[] = [
+                $item = [
                     'stored_name' => $stored_name,
                     'success'     => true,
                     'post_id'     => $post_id,
@@ -1391,12 +1837,19 @@ class Lisun_Manual_Import {
                     'edit_url'    => get_edit_post_link($post_id, 'raw'),
                     'view_url'    => get_permalink($post_id),
                 ];
+                self::remember_import_done($stored_name, 'import_batch_' . uniqid('', true), $item + [
+                    'post_title' => $post_title,
+                    'post_url'   => $item['edit_url'],
+                ]);
+                $results[] = $item;
             } catch (\Exception $e) {
                 ob_clean();
                 $results[] = ['stored_name' => $stored_name, 'success' => false, 'message' => $e->getMessage()];
             } catch (\Throwable $e) {
                 ob_clean();
                 $results[] = ['stored_name' => $stored_name, 'success' => false, 'message' => 'Import error: ' . $e->getMessage()];
+            } finally {
+                self::release_import_lock($stored_name, $lock_token);
             }
         }
 
@@ -1488,6 +1941,222 @@ class Lisun_Manual_Import {
     }
 
     // ==================== 工具方法 ====================
+
+    /**
+     * 导入锁：按 stored_name 原子占位，阻止同一上传文件被并发/重复导入。
+     * option 的唯一索引保证只有一个请求能 add_option 成功；异常/致命错误/
+     * wp_send_json_* 退出时由 shutdown 回调兜底释放，进程被杀时 15 分钟后过期。
+     */
+    private static function import_lock_option_name($stored_name) {
+        return 'lisun_import_lock_' . md5((string) $stored_name);
+    }
+
+    private static function get_import_lock($stored_name) {
+        $value = get_option(self::import_lock_option_name($stored_name), null);
+        return is_array($value) ? $value : null;
+    }
+
+    /**
+     * @return array{acquired:bool,token:string,holder:array}
+     */
+    private static function acquire_import_lock($stored_name, $job_id = '') {
+        $option_name = self::import_lock_option_name($stored_name);
+        $token = function_exists('wp_generate_password')
+            ? wp_generate_password(24, false, false)
+            : bin2hex(random_bytes(12));
+        $payload = [
+            'token'       => $token,
+            'stored_name' => (string) $stored_name,
+            'job_id'      => (string) $job_id,
+            'started_at'  => time(),
+            'expires'     => time() + 15 * MINUTE_IN_SECONDS,
+        ];
+
+        for ($attempt = 0; $attempt < 3; $attempt++) {
+            if (add_option($option_name, $payload, '', false)) {
+                self::$active_import_locks[$option_name] = $token;
+                if (!self::$import_lock_shutdown_registered) {
+                    self::$import_lock_shutdown_registered = true;
+                    register_shutdown_function([__CLASS__, 'release_all_import_locks']);
+                }
+                return ['acquired' => true, 'token' => $token, 'holder' => $payload];
+            }
+
+            // option 已存在：清掉请求内缓存（可能是 notoptions 缓存）后读取当前持有者。
+            if (function_exists('wp_cache_delete')) {
+                wp_cache_delete($option_name, 'options');
+                wp_cache_delete('notoptions', 'options');
+            }
+            $existing = get_option($option_name, null);
+            if (!is_array($existing)) {
+                // 可能刚好被释放/写入，重试原子占位。
+                continue;
+            }
+            if ((int) ($existing['expires'] ?? 0) > time()) {
+                return ['acquired' => false, 'token' => '', 'holder' => $existing];
+            }
+
+            // 只删除仍是同一份过期值的锁，避免误删其他请求刚接手的新锁。
+            global $wpdb;
+            if ($wpdb && !empty($wpdb->options)) {
+                $deleted = $wpdb->query($wpdb->prepare(
+                    "DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value = %s",
+                    $option_name,
+                    maybe_serialize($existing)
+                ));
+                if ($deleted) {
+                    if (function_exists('wp_cache_delete')) {
+                        wp_cache_delete($option_name, 'options');
+                        wp_cache_delete('notoptions', 'options');
+                    }
+                    continue;
+                }
+            }
+            return ['acquired' => false, 'token' => '', 'holder' => $existing];
+        }
+
+        $holder = get_option($option_name, null);
+        return ['acquired' => false, 'token' => '', 'holder' => is_array($holder) ? $holder : []];
+    }
+
+    private static function release_import_lock($stored_name, $token) {
+        self::release_import_lock_by_key(self::import_lock_option_name($stored_name), $token);
+    }
+
+    private static function release_import_lock_by_key($option_name, $token) {
+        unset(self::$active_import_locks[$option_name]);
+        if ($token === '') {
+            return;
+        }
+        $current = get_option($option_name, null);
+        if (!is_array($current) || !hash_equals((string) ($current['token'] ?? ''), (string) $token)) {
+            return; // 锁不属于当前请求（可能已过期被接手），不能删别人的锁。
+        }
+        $deleted = false;
+        global $wpdb;
+        if ($wpdb && !empty($wpdb->options)) {
+            $deleted = $wpdb->query($wpdb->prepare(
+                "DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value = %s",
+                $option_name,
+                maybe_serialize($current)
+            ));
+        } elseif (function_exists('delete_option')) {
+            $deleted = delete_option($option_name);
+        }
+        if ($deleted && function_exists('wp_cache_delete')) {
+            wp_cache_delete($option_name, 'options');
+            wp_cache_delete('notoptions', 'options');
+        }
+    }
+
+    /** shutdown 兜底：正常返回、wp_send_json_* 退出或致命错误时都释放本请求的锁。 */
+    public static function release_all_import_locks() {
+        $locks = self::$active_import_locks;
+        foreach ($locks as $option_name => $token) {
+            self::release_import_lock_by_key($option_name, $token);
+        }
+        self::$active_import_locks = [];
+    }
+
+    private static function import_done_key($stored_name) {
+        return 'lisun_import_done_' . md5((string) $stored_name);
+    }
+
+    private static function import_active_key($stored_name) {
+        return 'lisun_import_active_' . md5((string) $stored_name);
+    }
+
+    private static function get_import_done($stored_name) {
+        $done = get_transient(self::import_done_key($stored_name));
+        return (is_array($done) && !empty($done['result'])) ? $done : null;
+    }
+
+    private static function set_import_active($stored_name, $job_id) {
+        set_transient(self::import_active_key($stored_name), (string) $job_id, 30 * MINUTE_IN_SECONDS);
+    }
+
+    private static function clear_import_active($stored_name, $job_id) {
+        $active = get_transient(self::import_active_key($stored_name));
+        if ($active === false || (string) $active === (string) $job_id) {
+            delete_transient(self::import_active_key($stored_name));
+        }
+    }
+
+    /**
+     * 记录某 stored_name 已成功导入的结果（24h），重复请求直接返回该结果而不是再次 insert。
+     */
+    private static function remember_import_done($stored_name, $job_id, $result, $job = null) {
+        if (!is_array($job)) {
+            $job = array_merge(['status' => 'imported', 'job_id' => (string) $job_id], (array) $result);
+        }
+        if ((string) $job_id !== '') {
+            set_transient("lisun_import_{$job_id}", $job, DAY_IN_SECONDS);
+        }
+        set_transient(self::import_done_key($stored_name), [
+            'job_id' => (string) $job_id,
+            'job'    => $job,
+            'result' => $result,
+        ], DAY_IN_SECONDS);
+        self::clear_import_active($stored_name, $job_id);
+    }
+
+    /**
+     * 异步请求超时/失败后按 stored_name 查询原任务，前端据此继续轮询而不是盲目同步重发。
+     */
+    public static function ajax_import_lookup() {
+        self::check_nonce();
+        $stored_name = sanitize_text_field($_POST['stored_name'] ?? '');
+        if ($stored_name === '') {
+            wp_send_json_error(['message' => __('缺少文件名', 'lisun-manual')]);
+        }
+
+        $done = self::get_import_done($stored_name);
+        if ($done) {
+            wp_send_json_success([
+                'state'  => 'imported',
+                'job_id' => (string) ($done['job_id'] ?? ''),
+                'job'    => $done['job'] ?? null,
+                'result' => $done['result'] ?? $done['job'],
+            ]);
+        }
+
+        $active_job_id = get_transient(self::import_active_key($stored_name));
+        if ($active_job_id) {
+            $job = get_transient("lisun_import_{$active_job_id}");
+            if (is_array($job)) {
+                $state = (string) ($job['status'] ?? 'processing');
+                if ($state === 'error') {
+                    self::clear_import_active($stored_name, $active_job_id);
+                    wp_send_json_success(['state' => 'error', 'job_id' => (string) $active_job_id, 'job' => $job]);
+                }
+                wp_send_json_success(['state' => $state, 'job_id' => (string) $active_job_id, 'job' => $job]);
+            }
+            // job transient 已过期但锁/活动标记可能还在，视为仍在处理，让前端继续等待/刷新确认。
+            if (self::get_import_lock($stored_name)) {
+                wp_send_json_success(['state' => 'processing', 'job_id' => (string) $active_job_id, 'job' => null]);
+            }
+            self::clear_import_active($stored_name, $active_job_id);
+        }
+
+        $lock = self::get_import_lock($stored_name);
+        if ($lock && (int) ($lock['expires'] ?? 0) > time()) {
+            $holder_job = (string) ($lock['job_id'] ?? '');
+            if ($holder_job !== '') {
+                $job = get_transient("lisun_import_{$holder_job}");
+                if (is_array($job)) {
+                    wp_send_json_success([
+                        'state'  => (string) ($job['status'] ?? 'processing'),
+                        'job_id' => $holder_job,
+                        'job'    => $job,
+                    ]);
+                }
+            }
+            // 同步导入正在占锁，没有 job_id：确认“正在处理中”，不允许再次提交。
+            wp_send_json_success(['state' => 'processing', 'job_id' => $holder_job, 'job' => null]);
+        }
+
+        wp_send_json_success(['state' => 'none', 'job_id' => '', 'job' => null]);
+    }
 
     /**
      * 规范化 $_FILES 数组
@@ -1697,8 +2366,212 @@ class Lisun_Manual_Import {
         ]);
     }
 
+    /**
+     * 私有 DOCX 存储根目录（位于 Web 根目录之外）。
+     *
+     * 可用常量 LISUN_MANUAL_PRIVATE_DIR 或过滤器 lisun_manual_private_dir 覆盖；
+     * 默认 dirname(WP_CONTENT_DIR, 2)/.lisun-manual-private/（WordPress 根目录的上一级）。
+     * 该目录只由 PHP 读写，不生成任何公开 URL。
+     */
+    public static function get_private_docx_dir() {
+        $default = '';
+        if (defined('WP_CONTENT_DIR') && WP_CONTENT_DIR) {
+            $default = dirname(WP_CONTENT_DIR, 2) . '/' . '.lisun-manual-private/';
+        } elseif (defined('ABSPATH') && ABSPATH) {
+            $default = dirname(rtrim(ABSPATH, '/\\')) . '/' . '.lisun-manual-private/';
+        }
+        if (defined('LISUN_MANUAL_PRIVATE_DIR') && LISUN_MANUAL_PRIVATE_DIR) {
+            $default = rtrim((string) LISUN_MANUAL_PRIVATE_DIR, '/\\') . '/';
+        }
+        if (function_exists('apply_filters')) {
+            $filtered = apply_filters('lisun_manual_private_dir', $default);
+            if (is_string($filtered) && $filtered !== '') {
+                $default = $filtered;
+            }
+        }
+        $default = rtrim((string) $default, '/\\');
+        return $default === '' ? '' : $default . '/';
+    }
+
+    /**
+     * 建立私有目录并收紧权限（0700；Windows 忽略 chmod）。失败返回空字符串。
+     */
+    private static function ensure_private_docx_dir($subdir = '') {
+        $root = self::get_private_docx_dir();
+        if ($root === '') {
+            return '';
+        }
+        $dir = $root . ltrim((string) $subdir, '/\\');
+        $dir = rtrim($dir, '/\\') . '/';
+        if (!wp_mkdir_p($dir)) {
+            return '';
+        }
+        @chmod(rtrim($dir, '/\\'), 0700);
+        return $dir;
+    }
+
+    /** 旧版公开备份根目录（仅用于识别/迁移旧元数据，不再写入新文件）。 */
+    private static function legacy_public_backup_root() {
+        return rtrim(LISUN_MANUAL_PATH, '/\\') . '/backups/';
+    }
+
+    private static function is_legacy_public_docx_path($path) {
+        if (!is_string($path) || $path === '') {
+            return false;
+        }
+        $normalized = str_replace('\\', '/', $path);
+        $root = str_replace('\\', '/', self::legacy_public_backup_root());
+        if (stripos($normalized, $root) !== 0) {
+            return false;
+        }
+        $relative = substr($normalized, strlen($root));
+        return $relative !== '' && !in_array('..', explode('/', $relative), true);
+    }
+
+    /**
+     * 把一个旧公开 backups/ 中的 DOCX 复制到私有 legacy/ 子目录。
+     * 返回新的绝对路径；不是旧路径、文件不存在或复制校验失败时返回空串（保留旧路径回退）。
+     */
+    private static function migrate_legacy_docx_file($old_path) {
+        if (!self::is_legacy_public_docx_path($old_path) || !is_file($old_path)) {
+            return '';
+        }
+        $ext = strtolower(pathinfo($old_path, PATHINFO_EXTENSION));
+        if (!in_array($ext, self::ALLOWED_DOC_EXT, true)) {
+            return '';
+        }
+        $legacy_dir = self::ensure_private_docx_dir('legacy/');
+        if ($legacy_dir === '') {
+            return '';
+        }
+        $base = sha1($old_path) . '-' . sanitize_file_name(basename($old_path));
+        $new_path = $legacy_dir . $base;
+        if (!is_file($new_path)) {
+            if (!@copy($old_path, $new_path)) {
+                return '';
+            }
+            @chmod($new_path, 0600);
+        }
+        clearstatcache(true, $new_path);
+        if (@filesize($new_path) !== @filesize($old_path)
+            || @sha1_file($new_path) !== @sha1_file($old_path)) {
+            // 目标已存在但内容不同：换唯一名，绝不覆盖已迁移/当前在用的 DOCX。
+            $new_path = $legacy_dir . uniqid('mig_', true) . '-' . sanitize_file_name(basename($old_path));
+            if (!@copy($old_path, $new_path)) {
+                return '';
+            }
+            @chmod($new_path, 0600);
+            if (@filesize($new_path) !== @filesize($old_path)
+                || @sha1_file($new_path) !== @sha1_file($old_path)) {
+                @unlink($new_path);
+                return '';
+            }
+        }
+        return $new_path;
+    }
+
+    /**
+     * 尽力迁移指定文章仍指向公开 backups/ 的 DOCX meta 与覆盖历史中的旧路径。
+     * 不删除旧公开文件（避免其他未知引用丢失）；失败时保留旧路径，不影响后续读取。
+     *
+     * @return array<string,string> 旧路径 => 新私有路径
+     */
+    public static function migrate_legacy_docx_for_post($post_id) {
+        $post_id = (int) $post_id;
+        if ($post_id <= 0) {
+            return [];
+        }
+        $migrated = [];
+        $docx = get_post_meta($post_id, '_lisun_manual_docx_path', true);
+        if (self::is_legacy_public_docx_path($docx)) {
+            $new = self::migrate_legacy_docx_file($docx);
+            if ($new !== '') {
+                update_post_meta($post_id, '_lisun_manual_docx_path', $new);
+                $migrated[$docx] = $new;
+            }
+        }
+        $history = get_post_meta($post_id, '_lisun_manual_replace_history', true);
+        if (is_array($history)) {
+            $changed = false;
+            foreach ($history as &$entry) {
+                if (!is_array($entry)) {
+                    continue;
+                }
+                foreach (['docx_path', 'docx_copy'] as $key) {
+                    if (empty($entry[$key]) || !is_string($entry[$key])) {
+                        continue;
+                    }
+                    $old = $entry[$key];
+                    if (isset($migrated[$old])) {
+                        $entry[$key] = $migrated[$old];
+                        $changed = true;
+                        continue;
+                    }
+                    if (!self::is_legacy_public_docx_path($old)) {
+                        continue;
+                    }
+                    $new = self::migrate_legacy_docx_file($old);
+                    if ($new !== '') {
+                        $migrated[$old] = $new;
+                        $entry[$key] = $new;
+                        $changed = true;
+                    }
+                }
+            }
+            unset($entry);
+            if ($changed) {
+                update_post_meta($post_id, '_lisun_manual_replace_history', $history);
+            }
+        }
+        return $migrated;
+    }
+
+    /**
+     * 批量迁移旧公开 backups/ 中的 DOCX 元数据（供 WP-CLI 调用，例如：
+     * wp eval 'var_export(Lisun_Manual_Import::migrate_legacy_docx_backups(200));'）。
+     * 每批有上限，可重复执行；返回本批迁移数量与仍指向旧目录的文章 ID。
+     */
+    public static function migrate_legacy_docx_backups($limit = 100) {
+        $limit = max(1, min(1000, (int) $limit));
+        $like = '%' . 'backups/' . '%';
+        $ids_a = get_posts([
+            'post_type'      => 'any',
+            'post_status'    => 'any',
+            'fields'         => 'ids',
+            'posts_per_page' => $limit,
+            'meta_key'       => '_lisun_manual_docx_path',
+            'meta_value'     => $like,
+            'meta_compare'   => 'LIKE',
+            'suppress_filters' => true,
+        ]);
+        $ids_b = get_posts([
+            'post_type'      => 'any',
+            'post_status'    => 'any',
+            'fields'         => 'ids',
+            'posts_per_page' => $limit,
+            'meta_key'       => '_lisun_manual_replace_history',
+            'meta_value'     => $like,
+            'meta_compare'   => 'LIKE',
+            'suppress_filters' => true,
+        ]);
+        $ids = array_unique(array_merge((array) $ids_a, (array) $ids_b));
+        $migrated = 0;
+        $failed = [];
+        foreach (array_slice($ids, 0, $limit) as $id) {
+            $map = self::migrate_legacy_docx_for_post((int) $id);
+            if (!empty($map)) {
+                $migrated += count($map);
+            } else {
+                $failed[] = (int) $id;
+            }
+        }
+        return ['checked' => count($ids), 'migrated' => $migrated, 'unmigrated_ids' => $failed];
+    }
+
     // [修改时间：2026-11-05 11:49:15 +08:00] 每次覆盖前记录正文和原 DOCX 副本，旧文章标识不参与恢复。
     private static function save_replace_snapshot($post_id) {
+        // 先把该文章旧版公开 backups/ 中的 DOCX 迁到私有目录（失败则仍按旧路径读取）。
+        self::migrate_legacy_docx_for_post($post_id);
         $post = get_post($post_id);
         $history = get_post_meta($post_id, '_lisun_manual_replace_history', true);
         $history = is_array($history) ? $history : [];
@@ -1706,10 +2579,11 @@ class Lisun_Manual_Import {
         $copy = '';
         if ($docx && !is_file($docx)) throw new \Exception('原 DOCX 路径无效，无法保证撤回；未替换正文。');
         if ($docx && is_file($docx)) {
-            $dir = LISUN_MANUAL_PATH . 'backups/replacements/';
-            if (!wp_mkdir_p($dir)) throw new \Exception('无法建立 DOCX 撤回备份目录。');
+            $dir = self::ensure_private_docx_dir('replacements/');
+            if ($dir === '') throw new \Exception('无法建立私有 DOCX 撤回备份目录。');
             $copy = $dir . 'zh_' . $post_id . '_' . wp_generate_uuid4() . '.' . strtolower(pathinfo($docx, PATHINFO_EXTENSION));
             if (!copy($docx, $copy)) throw new \Exception('原 DOCX 备份失败，未替换正文。');
+            @chmod($copy, 0600);
         }
         $history[] = [
             'content' => $post->post_content,
@@ -1764,18 +2638,26 @@ class Lisun_Manual_Import {
             return;
         }
 
-        $backup_dir = LISUN_MANUAL_PATH . 'backups/';
-        if (!wp_mkdir_p($backup_dir)) {
-            if ($required) throw new \Exception('无法保存新 DOCX，正文已更新，可从覆盖记录撤回。');
+        // 旧公开路径只读回退/迁移，新写入一律进 Web 根目录之外的私有目录。
+        self::migrate_legacy_docx_for_post($post_id);
+
+        $backup_dir = self::ensure_private_docx_dir();
+        if ($backup_dir === '') {
+            if ($required) throw new \Exception('无法创建私有 DOCX 目录，正文已更新，可从覆盖记录撤回。');
             return;
         }
 
         $ext = strtolower(pathinfo($filepath, PATHINFO_EXTENSION));
+        if (!in_array($ext, self::ALLOWED_DOC_EXT, true)) {
+            if ($required) throw new \Exception('不支持的 DOCX 扩展名，未保存备份。');
+            return;
+        }
         $dest = $backup_dir . 'zh_' . $post_id . '.' . $ext;
         if (!@copy($filepath, $dest)) {
             if ($required) throw new \Exception('新 DOCX 备份失败，正文已更新，可从覆盖记录撤回。');
             return;
         }
+        @chmod($dest, 0600);
         update_post_meta($post_id, '_lisun_manual_docx_path', $dest);
     }
 

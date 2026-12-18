@@ -2608,34 +2608,11 @@ class Lisun_Manual_Import_Parser {
             }
         }
 
-        $url = trim((string) ($map['url'] ?? ''));
-        if ($url === '' || !function_exists('wp_remote_head')) return null;
-
-        // 一个导入批次内按 URL 缓存，而不是按 attachment_id + URL 缓存；
-        // 历史映射可能有多个 attachment_id，但同一 URL 只允许探测一次。
-        $cache_key = $url;
-        if (array_key_exists($cache_key, $this->image_map_health)) {
-            return $this->image_map_health[$cache_key] ? $map : null;
-        }
-
-        try {
-            $response = wp_remote_head($url, [
-                'timeout'     => 2,
-                'redirection' => 1,
-            ]);
-        } catch (\Throwable $e) {
-            // 网络异常只代表这条历史映射不可复用，不能中断整个导入。
-            $response = null;
-        }
-        $code = is_wp_error($response) ? 0 : (int) wp_remote_retrieve_response_code($response);
-        $usable = $code >= 200 && $code < 400;
-        $this->image_map_health[$cache_key] = $usable;
-
-        if (!$usable) {
-            error_log('LISUN Manual: stale image mapping skipped (' . $code . '): ' . $url);
-        }
-
-        return $usable ? $map : null;
+        // 不再对映射里的任意 URL 发 HEAD 探测：用户可编辑映射中的 new_url，
+        // wp_remote_head 会让后台向任意内网/元数据地址发起请求（SSRF）。
+        // 只信任本地存在且可读的附件；attachment_id=0 或附件已删除的历史映射
+        // 视为不可复用，交给当前文档重新上传。
+        return null;
     }
 
     /**
@@ -2753,6 +2730,13 @@ class Lisun_Manual_Import_Parser {
      * 变成 "LPCE-2-fig01.jpg"。
      */
     private function maybe_update_map_name($extracted, $desired_filename) {
+        // 安全停用自动重命名。完整改名必须同步更新 _wp_attached_file、
+        // metadata['file'] 与全部 sizes、original_image、guid、所有同附件的映射别名
+        // 以及已入库正文里写死的旧 URL；旧实现目标重名时仍改写 metadata/map，
+        // 会把映射指到别的文件（P2-15）。在完整实现并补回归测试前保持关闭，
+        // 只复用原附件和原映射，不做任何元数据/映射改写。
+        return;
+
         if (empty($desired_filename) || empty($extracted['hash'])) return;
 
         $hash = $extracted['hash'];
@@ -2807,7 +2791,7 @@ class Lisun_Manual_Import_Parser {
             update_post_meta($attachment_id, '_wp_attached_file', $new_rel);
         }
 
-        // 更新 wp_posts（post_title, post_name, guid）
+        // 更新附件文章记录（post_title, post_name, guid）
         wp_update_post([
             'ID'         => $attachment_id,
             'post_title' => pathinfo($new_name, PATHINFO_FILENAME),

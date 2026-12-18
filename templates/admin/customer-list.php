@@ -11,7 +11,8 @@ $user_customer_type = Lisun_Manual_Customer::get_user_customer_type(); // 当前
 $today = current_datetime();
 ?>
 <div class="wrap" id="lisun-share" data-nonce="<?php echo esc_attr(wp_create_nonce('lisun_manual_nonce')); ?>"
-     data-prefix="<?php echo get_option('lisun_page_lang', 'zh') === 'en' ? 'EN' : 'CN'; ?>">
+     data-prefix="<?php echo get_option('lisun_page_lang', 'zh') === 'en' ? 'EN' : 'CN'; ?>"
+     data-manual-url="<?php echo esc_attr(home_url('/manual/')); ?>">
     <h1>分享管理</h1>
     <nav class="nav-tab-wrapper" aria-label="分享管理">
         <button type="button" class="nav-tab nav-tab-active" data-tab="accounts" aria-controls="share-accounts" aria-pressed="true">基础信息</button>

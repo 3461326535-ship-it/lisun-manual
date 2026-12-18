@@ -484,6 +484,7 @@ $is_en = get_option('lisun_page_lang', 'zh') === 'en';
                 // 归档页只读取后台同步/人工保存的记录，不在前台实时匹配产品视频。
                 $videos     = json_decode(get_post_meta(get_the_ID(), '_lisun_manual_videos', true), true) ?: [];
                 $software   = json_decode(get_post_meta(get_the_ID(), '_lisun_manual_software', true), true) ?: [];
+                $product_no = get_post_meta(get_the_ID(), 'product-no', true);
 
                 // 去掉 "xxx操作说明书" / "xxx说明书" 等后缀，只保留产品名称
                 $title = get_the_title();

@@ -52,6 +52,25 @@ class Lisun_Manual_Customer {
     }
 
     /**
+     * 客户会话版本：改密/重置密码后递增，使已签发的客户 Cookie 失效。
+     * 历史账号没有该字段时视为 1。它与 share_id（日志归属标识）相互独立。
+     */
+    public static function get_auth_version($customer) {
+        $version = is_array($customer) && isset($customer['auth_version'])
+            ? (int) $customer['auth_version']
+            : 1;
+        return $version > 0 ? $version : 1;
+    }
+
+    /**
+     * 递增会话版本；不修改 share_id。
+     */
+    public static function bump_auth_version(&$customer) {
+        $customer['auth_version'] = self::get_auth_version($customer) + 1;
+        return $customer['auth_version'];
+    }
+
+    /**
      * 获取语言前缀（用于密码开头标识）
      * 中文站 → CN，英文站 → EN
      */
@@ -275,7 +294,7 @@ class Lisun_Manual_Customer {
         if (!current_user_can('edit_pages')) {
             wp_send_json_error(['message' => '权限不足。']);
         }
-        self::check_nonce();
+        self::check_nonce_only();
         if (!in_array(self::get_user_customer_type(), ['both', 'pre_sale', 'after_sale'], true)) {
             wp_send_json_error(['message' => '权限不足。']);
         }
@@ -400,6 +419,7 @@ class Lisun_Manual_Customer {
 
         $customers[$username] = [
             'share_id'       => wp_generate_uuid4(),
+            'auth_version'   => 1,
             'serial'         => self::get_next_serial(),
             'type'           => $type,
             'product_models' => $product_models,
@@ -431,6 +451,7 @@ class Lisun_Manual_Customer {
 
         $old_username   = sanitize_text_field($_POST['old_username'] ?? '');
         $type           = sanitize_text_field($_POST['type'] ?? '');
+        $has_models_field = array_key_exists('product_models', $_POST);
         $model_refs = self::normalize_model_values($_POST['product_models'] ?? []);
         $product_models = $model_refs['slugs'];
         $doc_type       = sanitize_text_field($_POST['doc_type'] ?? '');
@@ -460,6 +481,16 @@ class Lisun_Manual_Customer {
             || ($scope !== 'both' && (($data['type'] ?? '') !== $scope || ($type !== '' && $type !== $scope)))) {
             wp_send_json_error(['message' => '无权修改该账号类型。']);
         }
+        $effective_type = $type !== '' ? $type : (string) ($data['type'] ?? '');
+        $type_changed = $effective_type !== (string) ($data['type'] ?? '');
+        // A legacy pre_sale account without models may still be edited for its
+        // note/password, but a new/changed model submission must never clear
+        // its required model list.
+        if ($effective_type === 'pre_sale'
+            && ($has_models_field || $type_changed)
+            && empty($model_refs['ids'])) {
+            wp_send_json_error(['message' => '售前客户至少选择一个产品型号。']);
+        }
         if ($old_username !== $new_username && empty($data['share_id'])) {
             $data['legacy_username'] = $old_username;
             $data['share_id'] = wp_generate_uuid4();
@@ -467,15 +498,23 @@ class Lisun_Manual_Customer {
         if ($type) {
             $data['type'] = $type;
         }
-        $data['product_models'] = $product_models;
-        $data['product_model_ids'] = $model_refs['ids'];
+        if ($has_models_field) {
+            $data['product_models'] = $product_models;
+            $data['product_model_ids'] = $model_refs['ids'];
+        }
         if ($doc_type) {
             $data['doc_type'] = $doc_type;
         }
         $data['note'] = $note;
         if ($password !== '') {
+            $old_hash = isset($data['hash']) && is_string($data['hash']) ? $data['hash'] : '';
+            $password_changed = $old_hash === '' || !password_verify($password, $old_hash);
             $data['hash'] = password_hash($password, PASSWORD_DEFAULT);
             $data['password_plain'] = $password;
+            if ($password_changed) {
+                // 改密必须吊销旧 Cookie；share_id 保留用于日志归属。
+                self::bump_auth_version($data);
+            }
         }
 
         unset($customers[$old_username]);
@@ -527,6 +566,7 @@ class Lisun_Manual_Customer {
         $new_password = self::generate_password();
         $customers[$username]['hash'] = password_hash($new_password, PASSWORD_DEFAULT);
         $customers[$username]['password_plain'] = $new_password;
+        self::bump_auth_version($customers[$username]); // 吊销旧 Cookie，保留 share_id
         self::save_all($customers);
 
         wp_send_json_success([
@@ -603,6 +643,10 @@ class Lisun_Manual_Customer {
                 $product_models = array_filter(array_map('trim', explode(';', $models_raw)));
             }
             $model_refs = self::normalize_model_values($product_models);
+            if ($type === 'pre_sale' && empty($model_refs['ids'])) {
+                $skipped++;
+                continue;
+            }
 
             if (empty($password)) {
                 $password = self::generate_password();
@@ -610,9 +654,16 @@ class Lisun_Manual_Customer {
 
             $is_new = !isset($customers[$username]);
             $existing = $customers[$username] ?? [];
+            $auth_version = self::get_auth_version($existing);
+            $old_hash = isset($existing['hash']) && is_string($existing['hash']) ? $existing['hash'] : '';
+            if (!$is_new && ($old_hash === '' || !password_verify($password, $old_hash))) {
+                // CSV 导入也会替换密码；密码变化时吊销旧会话。
+                $auth_version++;
+            }
 
             $customers[$username] = [
                 'share_id'       => $is_new ? wp_generate_uuid4() : ($existing['share_id'] ?? ''),
+                'auth_version'   => $auth_version,
                 'serial'         => $existing['serial'] ?? ($is_new ? self::get_next_serial() : ''),
                 'type'           => $type,
                 'product_models' => $model_refs['slugs'],
@@ -652,8 +703,72 @@ class Lisun_Manual_Customer {
     public static function ajax_delete_logs() {
         self::check_permission();
         self::get_all(); // Preserve visit statistics before clearing retained logs.
-        update_option('lisun_access_logs', []);
+        $logs = get_option('lisun_access_logs', []);
+        if (!is_array($logs)) {
+            $logs = [];
+        }
+        $scope = self::get_user_customer_type();
+        if ($scope === 'both') {
+            update_option('lisun_access_logs', []);
+            wp_send_json_success();
+        }
+
+        // 非 both 管理员只能删除自己 scope 内的客户日志；提交的过滤条件不影响范围。
+        // 归属解析规则与 Lisun_Manual_Share_List::logs() 一致：优先 share_id，
+        // 其次只承认升级前账号的 legacy_username/同名的无 share_id 日志。
+        $customers = self::get_all();
+        $remaining = [];
+        foreach ($logs as $row) {
+            if (!is_array($row)) {
+                $remaining[] = $row;
+                continue;
+            }
+            $owner = self::log_owner($customers, $row);
+            if ($owner !== null && ($customers[$owner]['type'] ?? '') === $scope) {
+                continue;
+            }
+            $remaining[] = $row;
+        }
+        update_option('lisun_access_logs', array_values($remaining));
         wp_send_json_success();
+    }
+
+    /**
+     * 解析一条访问日志归属于哪个当前客户（与 Share_List::logs 的范围归属保持一致）。
+     */
+    private static function log_owner($customers, $row) {
+        if (!is_array($customers) || !is_array($row)) {
+            return null;
+        }
+        $share_id = isset($row['share_id']) ? (string) $row['share_id'] : '';
+        if ($share_id !== '') {
+            $owner = null;
+            foreach ($customers as $name => $data) {
+                if ((string) ($data['share_id'] ?? '') === $share_id) {
+                    $owner = (string) $name;
+                }
+            }
+            return $owner;
+        }
+        $legacy = isset($row['username']) ? (string) $row['username'] : '';
+        if ($legacy === '') {
+            return null;
+        }
+        $owner = null;
+        foreach ($customers as $name => $data) {
+            $legacy_name = $data['legacy_username'] ?? (empty($data['share_id']) ? $name : '');
+            if ((string) $legacy_name === $legacy) {
+                $owner = (string) $name;
+            }
+        }
+        if ($owner === null) {
+            return null;
+        }
+        // 旧用户名可能曾被另一位客户使用：早于当前客户创建时间的无 share_id 日志不归它。
+        if (($row['time'] ?? '') < ($customers[$owner]['created'] ?? '')) {
+            return null;
+        }
+        return $owner;
     }
 
     /**

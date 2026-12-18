@@ -361,7 +361,7 @@ $log_total = $logs_result['total'];
                         <span style="color:#999;">—</span>
                     <?php endif; ?>
                 </td>
-                <td><?php echo $last_sync ?: '—'; ?></td>
+                <td><?php echo esc_html($last_sync ?: '—'); ?></td>
                 <td>
                     <button type="button" class="button button-small lisun-toggle-lock <?php echo $locked ? 'button-primary' : ''; ?>"
                             data-id="<?php echo $post->ID; ?>"

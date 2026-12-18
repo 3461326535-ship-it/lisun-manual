@@ -83,7 +83,22 @@ chattr +i .user.ini
 
 ### 2.4 其它
 
-- `wp-content/uploads` 可写（缓存目录 `uploads/lisun-pdf/`，程序自动创建并写 `.htaccess` 拒绝直连）
+- **PDF 缓存目录默认在站点 web 根目录之外**：`dirname(ABSPATH)/lisun-manual-pdf-cache-<站点目录名>/`
+  （例如站点根目录 `/www/wwwroot/example.com`，缓存就在 `/www/wwwroot/lisun-manual-pdf-cache-example.com/`）。
+  需保证运行 PHP-FPM 的用户（宝塔一般是 `www`）能创建/写入该目录；若父目录不可写，先手工建目录并 `chown www:www`。
+- 站点 `.user.ini` 的 `open_basedir` 也要包含该缓存目录（它在站点根目录之外），例如：
+  ```
+  :/www/wwwroot/lisun-manual-pdf-cache-example.com/
+  ```
+- 可在 `wp-config.php` 指定别的 webroot 外目录（推荐用绝对路径）：
+  ```php
+  define('LISUN_MANUAL_PDF_CACHE_DIR', '/var/lib/lisun-manual/pdf-cache');
+  ```
+  或用过滤器 `lisun_manual_pdf_cache_dir` 覆盖。
+- 如果 WordPress 装在站点子目录（`ABSPATH` 不是站点根目录），`dirname(ABSPATH)` 可能仍在 webroot 内，
+  **必须**显式配置 `LISUN_MANUAL_PDF_CACHE_DIR` 到真正的 webroot 外目录。
+- 旧版缓存目录 `wp-content/uploads/lisun-pdf/` 升级后不再被读写，也不会被自动删除（旧文件仍可能被直接访问，
+  见 4.4 的 Nginx 拒绝规则；确认新缓存正常后可人工清理旧目录）。
 - 磁盘余量：每份 PDF 约 **3–7MB**，按常下载的手册数量估算
 - 内存：单次渲染峰值约 **1GB**；2 核 2G 以下机器建议不要开
 
@@ -134,7 +149,48 @@ add_filter('lisun_manual_chrome_bin', fn() => '/your/path/chrome-headless-shell'
 ### 4.3 密码门
 
 沿用插件现有 Access Control（`Lisun_Manual_Access_Control::access_check`），无需改动。
-下载流程内部走 120 秒一次性令牌，chrome 渲染时以本机（127.0.0.1）+ 令牌绕过密码门，避免把登录页打成 PDF。
+下载流程内部走 600 秒一次性令牌（`TOKEN_TTL`，大于排队 `GEN_WAIT` 90 秒 + 渲染上限 `GEN_TIMEOUT` 180 秒），
+拿到全局锁后、Chrome 渲染前还会续签一次。Chrome 渲染时以本机（127.0.0.1）+ 令牌绕过密码门；
+只有真正通过令牌校验渲染的页面才会被缓存（401 登录页会被拒绝，不会变成“PDF”）。
+
+### 4.4 Nginx 拒绝直连缓存（必须）
+
+`.htaccess` 只对 Apache 生效，**Nginx 默认不读取**。若站点以前版本在
+`wp-content/uploads/lisun-pdf/` 留过缓存，或你把 `LISUN_MANUAL_PDF_CACHE_DIR` 指到了 webroot 内，
+必须在站点 Nginx server 块中加入（注意 `^~` 与末尾斜杠）：
+
+```nginx
+# 旧版公开缓存目录（升级后仍可能留有旧 PDF）
+location ^~ /wp-content/uploads/lisun-pdf/ {
+    deny all;
+    return 403;
+}
+```
+
+若自定义缓存目录位于 webroot 内，如 `/wp-content/private-pdf/`，再照抄一条对应 location：
+```nginx
+location ^~ /wp-content/private-pdf/ {
+    deny all;
+    return 403;
+}
+```
+
+`nginx -t && nginx -s reload` 后，用浏览器无 Cookie 匿名访问一个已存在的缓存 PDF 链接，必须是 **403**。
+Apache 由程序自动写入的 `.htaccess`（`Require all denied`）拒绝，同样要匿名验证一次 403。
+默认的 webroot 外目录不需要 Nginx 规则（Web 服务器根本映射不到）。
+
+### 4.5 后台预热 cron（可选）
+
+缓存预热脚本是 CLI-only 的 `tools/prewarm-pdf.php`，以运行 PHP-FPM 的同一用户执行，
+避免生成的文件归属不一致导致前台无法覆盖/删除：
+
+```cron
+# 空闲时段每 10 分钟预热最多 2 篇（路径按实际站点/PHP 版本修改）
+*/10 * * * * runuser -u www -- /www/server/php/82/bin/php /www/wwwroot/example.com/wp-content/plugins/lisun-manual/tools/prewarm-pdf.php 2 >> /var/log/lisun-pdf-prewarm.log 2>&1
+```
+
+预热成功才会计数；失败的篇目记入 `lisun_pdf_prewarm_failures` 选项并在后续 cron 里重试。
+预热同样使用 `LISUN_MANUAL_PDF_CACHE_DIR` / `open_basedir` 配置，先手工跑一次确认输出 `generated` 正常。
 
 ---
 
@@ -169,9 +225,12 @@ add_filter('lisun_manual_chrome_bin', fn() => '/your/path/chrome-headless-shell'
 
 ## 7. 运维
 
-- **缓存**：`wp-content/uploads/lisun-pdf/{post_id}-{md5}.pdf`
+- **缓存**：默认 `dirname(ABSPATH)/lisun-manual-pdf-cache-<站点目录名>/{post_id}-{md5}-{hmac}.pdf`
+  - 第三段 HMAC 用站点密钥（`wp_salt('auth')`）派生，仅凭 post_id/lang/home_url 无法推导完整文件名；同一篇文章在密钥不变时路径稳定可复用
   - 键含 `CACHE_VER`，`class-pdf-download.php` 里生成逻辑变更时 +1 即可整体失效
   - 新文件生成后会删除同文章旧版本文件
   - 无自动过期策略，手册量大时可加定时任务清理 30 天未访问的缓存
+  - 旧版 `uploads/lisun-pdf/` 的缓存不再被读取，也不自动删除；部署 4.4 的 Nginx 规则后可按需人工清理
 - **排队**：`GEN_WAIT`（默认 90 秒）控制排队上限，超时直接失败提示重试
+- **令牌**：`TOKEN_TTL`（600 秒）必须大于 `GEN_WAIT + GEN_TIMEOUT`（90 + 180 秒）；修改这些常量时保持该关系
 - **升级 chrome**：替换二进制后无需改代码（版本 ≥126 即可）

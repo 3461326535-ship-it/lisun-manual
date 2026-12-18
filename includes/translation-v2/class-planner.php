@@ -139,7 +139,26 @@ class Lisun_Manual_V2_Planner {
             $value = html_entity_decode((string) $value, ENT_QUOTES | ENT_HTML5, 'UTF-8');
             return trim((string) preg_replace('/\s+/u', ' ', $value));
         };
-        return $normalize($old['source_text'] ?? '') === $normalize($current['source_text'] ?? '');
+        $old_text = $normalize($old['source_text'] ?? '');
+        $new_text = $normalize($current['source_text'] ?? '');
+        if ($old_text !== $new_text) return false;
+        // An image-only unit has no text to translate; sync_image_tags()
+        // copies its current <img> markup locally, so it stays reusable.
+        if ($new_text === '') return true;
+        // Link targets / alt / title / data-* are semantic content even though
+        // they do not change source_text. A reused target template would keep
+        // the stale old value, so such a unit must go through the transport
+        // again. Purely presentational attributes (class/style/id/width...)
+        // are ignored by the signature. <img> tags are excluded because the
+        // planner re-synchronises them from the current source below; the
+        // "only the image changed" path must not call the translator.
+        return Lisun_Manual_V2_Unit_Extractor::semantic_attribute_signature(
+                (string) ($old['source_html'] ?? ''),
+                ['img']
+            ) === Lisun_Manual_V2_Unit_Extractor::semantic_attribute_signature(
+                (string) ($current['source_html'] ?? ''),
+                ['img']
+            );
     }
 
     private static function sync_image_tags($target, $source, $image_only = false) {

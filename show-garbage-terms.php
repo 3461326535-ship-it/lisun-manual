@@ -1,4 +1,5 @@
 <?php
+if (PHP_SAPI !== 'cli') { http_response_code(404); exit; }
 /**
  * 只读：列出「已删除垃圾术语」的真实错译例子（第二类）。
  * 只统计每篇当前【生效 revision】的 occurrence（superseded 旧版本一律不计）。

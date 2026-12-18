@@ -315,8 +315,6 @@ class Lisun_Manual_V2_Materializer {
         if (!is_array($parts)) return (string) $text;
 
         $result = '';
-        $last_was_term = false;
-        $last_term_value = '';
         $part_count = count($parts);
         // Use indexed access instead of foreach values here.  The next text
         // part may be trimmed when it duplicates a rendered term; that
@@ -346,28 +344,15 @@ class Lisun_Manual_V2_Materializer {
                     );
                 }
                 $result .= $value;
-                $last_term_value = (string) $value;
-                $last_was_term = true;
                 continue;
             }
 
-            // [修改时间：2026-11-16 15:40:00 +08:00]
-            // 槽位展开后下一个词会直接贴上来：
-            // "{{term}}the interior" → "Integrating Spherethe interior"。
-            // 只在两侧都是英文字母时补一个空格，标点/标签边界不受影响。
-            if ($last_was_term && $part !== '' && $last_term_value !== '') {
-                $tail_char = substr(rtrim($last_term_value), -1);
-                $leading = ltrim($part);
-                $head_char = $leading !== '' ? substr($leading, 0, 1) : '';
-                if ($tail_char !== '' && preg_match('/[A-Za-z]/', $tail_char)
-                    && $head_char !== '' && preg_match('/[A-Za-z]/', $head_char)) {
-                    $part = ' ' . $leading;
-                }
-            }
+            // Never invent whitespace around a term slot. The provider's
+            // response is authoritative for word boundaries: a slot placed
+            // inside a word or before a plural suffix ("{{LISUN_TERM:...}}s")
+            // must expand to "Spheres", not "Sphere s". Spaces or explicit
+            // separators that the provider itself returned are kept as-is.
             $result .= $part;
-            // 普通文本段之后必须复位：补空格只对紧跟在术语槽位后面的那一段
-            // 生效，否则后续段落也会被当成“紧跟术语”而重复判断。
-            $last_was_term = false;
         }
         return $result;
     }

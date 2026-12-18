@@ -206,7 +206,7 @@ class Lisun_Manual_V2_Runner {
             ];
         }
 
-        $current_hash = hash('sha256', (string) $content . "\nTITLE\n" . (string) $title);
+        $current_hash = Lisun_Manual_V2_Repository::source_hash($content, $title);
         $active_hash = (string) ($active['revision']['source_hash'] ?? '');
         if ($active_hash !== '' && hash_equals($active_hash, $current_hash)) {
             return [
@@ -247,26 +247,41 @@ class Lisun_Manual_V2_Runner {
                 (string) ($active_title_units[0]['source_text'] ?? '')
             );
 
-        // 2026-10-29：图片 URL 位于文档骨架或翻译单元源码中，仅比较语义文本会漏掉
-        // “只换了图片”的修改：正文文字没变，但远程站必须收到新的图片链接，
-        // 否则会一直显示换图前的旧图。这里按顺序比较 <img src>，避免把换图
-        // 误判成“仅格式变化”而跳过重译。
-        // 2026-11-03：不能只比较 source_skeleton；先把历史 source_html 单元放回
-        // 骨架，得到完整历史源文后再比较，否则单元内部的换图仍会被漏掉。
+        // 把历史 source_html 单元放回骨架，得到完整的历史源文后再比较
+        // 语义属性（换图/换链接可能位于骨架，也可能位于单元内部）。
         $active_source_html = self::rebuild_active_source_html($active);
-        if ($body_matches && $title_matches
-            && self::image_src_signature((string) $content)
-                !== self::image_src_signature($active_source_html)) {
-            return [
-                'matches' => false,
-                'raw_matches' => false,
-                'reason' => 'images_changed',
-                'current_hash' => $current_hash,
-                'active_hash' => $active_hash,
-            ];
-        }
-
         if ($body_matches && $title_matches) {
+            // 2026-10-29：图片 URL 位于文档骨架或翻译单元源码中，仅比较语义文本会漏掉
+            // “只换了图片”的修改：正文文字没变，但远程站必须收到新的图片链接，
+            // 否则会一直显示换图前的旧图。这里按顺序比较 <img src>，避免把换图
+            // 误判成“仅格式变化”而跳过重译。
+            // 2026-11-03：不能只比较 source_skeleton；先把历史 source_html 单元放回
+            // 骨架，得到完整历史源文后再比较，否则单元内部的换图仍会被漏掉。
+            if (self::image_src_signature((string) $content)
+                !== self::image_src_signature($active_source_html)) {
+                return [
+                    'matches' => false,
+                    'raw_matches' => false,
+                    'reason' => 'images_changed',
+                    'current_hash' => $current_hash,
+                    'active_hash' => $active_hash,
+                ];
+            }
+            // 2026-12-18：href/src/alt/title/data-* 等语义属性变化不会改变
+            // source_text，但属于真实内容变化（链接目标、替代文本、工具提示）。
+            // 仅比较可见文字会把“只改链接”误判成 format_only，导致术语应用
+            // 继续沿用旧 href/alt。纯样式属性（class/style/id/width...）不参与
+            // 这个签名，不会造成误判。
+            if (Lisun_Manual_V2_Unit_Extractor::semantic_attribute_signature((string) $content)
+                !== Lisun_Manual_V2_Unit_Extractor::semantic_attribute_signature($active_source_html)) {
+                return [
+                    'matches' => false,
+                    'raw_matches' => false,
+                    'reason' => 'attributes_changed',
+                    'current_hash' => $current_hash,
+                    'active_hash' => $active_hash,
+                ];
+            }
             return [
                 'matches' => true,
                 'raw_matches' => false,
@@ -369,6 +384,8 @@ class Lisun_Manual_V2_Runner {
     public static function apply_glossary_only($post_id, $content, $title, $glossary) {
         $active = Lisun_Manual_V2_Repository::get_active_snapshot($post_id);
         if (!$active) return new WP_Error('v2_no_revision', '没有找到 V2 翻译版本，请先完整翻译一次');
+        // Revision this job is based on; re-checked under the row lock at commit.
+        $expected_revision_id = (int) ($active['revision']['id'] ?? 0);
 
         $source_check = self::compare_source_to_active_revision($post_id, $content, $title, $active);
         $source_hash = (string) ($source_check['current_hash'] ?? hash(
@@ -529,7 +546,10 @@ class Lisun_Manual_V2_Runner {
             $source_hash,
             (string) ($active['revision']['source_skeleton'] ?? ''),
             $units,
-            (int) get_option('lisun_glossary_revision', 0)
+            (int) get_option('lisun_glossary_revision', 0),
+            null,
+            $expected_revision_id,
+            $source_hash
         );
         if (is_wp_error($revision)) return $revision;
 
@@ -549,12 +569,13 @@ class Lisun_Manual_V2_Runner {
 
         return [
             'revision_id' => $revision,
+            'source_hash' => $source_hash,
             // Preserve the exact one-shot selection used by this run. The
             // temporary post override is cleared during planning, so the
             // publication stage must not re-read the post defaults.
             'glossary_term_ids' => array_values(array_filter(array_map(function ($term) {
                 return (string) ($term['term_id'] ?? '');
-            }, (array) $current_terms))),
+            }, (array) $glossary))),
             'content' => $public_content,
             'title' => $public_title,
             'units' => count($units),
@@ -580,6 +601,7 @@ class Lisun_Manual_V2_Runner {
             'title_and_body_changed' => '源文指纹不一致：标题和正文都已变化，请先重新翻译；应用术语表不会自动重译',
             'body_parse_failed' => '源文指纹不一致：当前正文 HTML 无法按翻译单元解析，请先重新翻译',
             'images_changed' => '源文中的图片已更换，请先重新翻译以把新图片同步到远程站',
+            'attributes_changed' => '源文中的链接地址、图片地址或 alt/title 等语义属性已变化，请先重新翻译',
         ];
         return $messages[$reason] ?? '源文指纹不一致：无法确认当前源文与翻译版本对应，请先重新翻译';
     }
@@ -845,6 +867,8 @@ class Lisun_Manual_V2_Runner {
         $title_unit = Lisun_Manual_V2_Unit_Extractor::extract_plain((string) $title, 'title', 'title');
 
         $active = Lisun_Manual_V2_Repository::get_active_snapshot($post_id);
+        // Revision this job is based on; re-checked under the row lock at commit.
+        $expected_revision_id = $active ? (int) ($active['revision']['id'] ?? 0) : 0;
         $legacy_active = $active
             && (string) ($active['revision']['transport_version'] ?? 'legacy')
                 !== Lisun_Manual_V2_Schema::TRANSPORT_VERSION;
@@ -1043,13 +1067,16 @@ class Lisun_Manual_V2_Runner {
         );
         if (is_wp_error($public_title)) return $public_title;
 
-        $source_hash = hash('sha256', (string) $content . "\nTITLE\n" . (string) $title);
+        $source_hash = Lisun_Manual_V2_Repository::source_hash($content, $title);
         $revision = Lisun_Manual_V2_Repository::save_committed_revision(
             $post_id,
             $source_hash,
             $content_document['skeleton'],
             $ordered,
-            (int) get_option('lisun_glossary_revision', 0)
+            (int) get_option('lisun_glossary_revision', 0),
+            null,
+            $expected_revision_id,
+            $source_hash
         );
         if (is_wp_error($revision)) return $revision;
         self::progress($post_id, 'saving', 86, '翻译单元已保存，正在准备发布…', [
@@ -1070,6 +1097,12 @@ class Lisun_Manual_V2_Runner {
 
         return [
             'revision_id' => $revision,
+            'source_hash' => $source_hash,
+            // The publish stage uses this to record full-translation glossary
+            // application audit rows (and update article scopes).
+            'glossary_term_ids' => array_values(array_filter(array_map(function ($term) {
+                return (string) ($term['term_id'] ?? '');
+            }, (array) $current_terms))),
             'content' => $public_content,
             'title' => $public_title,
             'units' => count($ordered),

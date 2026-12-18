@@ -452,83 +452,87 @@ class Lisun_Manual_Translate {
                 'methods'  => 'POST',
                 'callback' => [__CLASS__, 'rest_translate_single'],
                 'permission_callback' => function () {
-                    return current_user_can('edit_posts');
+                    return current_user_can('manage_options');
                 },
             ]);
             register_rest_route('lisun-manual/v1', '/translate/retranslate', [
                 'methods'  => 'POST',
                 'callback' => [__CLASS__, 'rest_retranslate'],
                 'permission_callback' => function () {
-                    return current_user_can('edit_posts');
+                    return current_user_can('manage_options');
                 },
             ]);
             register_rest_route('lisun-manual/v1', '/translate/retry-push', [
                 'methods'  => 'POST',
                 'callback' => [__CLASS__, 'rest_retry_push'],
                 'permission_callback' => function () {
-                    return current_user_can('edit_posts');
+                    return current_user_can('manage_options');
                 },
             ]);
             register_rest_route('lisun-manual/v1', '/translate/reapply-glossary', [
                 'methods'  => 'POST',
                 'callback' => [__CLASS__, 'rest_reapply_glossary'],
                 'permission_callback' => function () {
-                    return current_user_can('edit_posts');
+                    return current_user_can('manage_options');
                 },
             ]);
             register_rest_route('lisun-manual/v1', '/translate/delete-backup', [
                 'methods'  => 'POST',
                 'callback' => [__CLASS__, 'rest_delete_translation_backup'],
                 'permission_callback' => function () {
-                    return current_user_can('edit_posts');
+                    return current_user_can('manage_options');
                 },
             ]);
             register_rest_route('lisun-manual/v1', '/translate/(?P<id>\d+)', [
                 'methods'  => 'DELETE',
                 'callback' => [__CLASS__, 'rest_delete_translation'],
                 'permission_callback' => function () {
-                    return current_user_can('edit_posts');
+                    return current_user_can('manage_options');
                 },
             ]);
             register_rest_route('lisun-manual/v1', '/translate/progress/(?P<id>\d+)', [
                 'methods'  => 'GET',
                 'callback' => [__CLASS__, 'rest_translate_progress'],
                 'permission_callback' => function () {
-                    return current_user_can('edit_posts');
+                    return current_user_can('manage_options');
                 },
             ]);
             register_rest_route('lisun-manual/v1', '/translate/batch-progress', [
                 'methods'  => 'GET',
                 'callback' => [__CLASS__, 'rest_batch_progress'],
                 'permission_callback' => function () {
-                    return current_user_can('edit_posts');
+                    return current_user_can('manage_options');
                 },
             ]);
             register_rest_route('lisun-manual/v1', '/translate/batch-progress', [
                 'methods'  => 'POST',
                 'callback' => [__CLASS__, 'rest_update_batch_progress'],
                 'permission_callback' => function () {
-                    return current_user_can('edit_posts');
+                    return current_user_can('manage_options');
                 },
             ]);
             // Worker 端点：处理队列中的任务（fire-and-forget 触发）
             register_rest_route('lisun-manual/v1', '/translate/worker', [
                 'methods'  => 'POST',
                 'callback' => [__CLASS__, 'rest_translate_worker'],
-                'permission_callback' => '__return_true',
+                'permission_callback' => function ($request) {
+                    return self::verify_worker_request($request);
+                },
             ]);
             // Worker 循环端点：持续处理队列直到清空或超时（用于并行批量翻译）
             register_rest_route('lisun-manual/v1', '/translate/worker-loop', [
                 'methods'  => 'POST',
                 'callback' => [__CLASS__, 'rest_translate_worker_loop'],
-                'permission_callback' => '__return_true',
+                'permission_callback' => function ($request) {
+                    return self::verify_worker_request($request);
+                },
             ]);
             // 批量入队：将所有 pending 中文页面加入翻译队列
             register_rest_route('lisun-manual/v1', '/translate/enqueue-all', [
                 'methods'  => 'POST',
                 'callback' => [__CLASS__, 'rest_enqueue_all_pending'],
                 'permission_callback' => function () {
-                    return current_user_can('edit_posts');
+                    return current_user_can('manage_options');
                 },
             ]);
             // 编辑锁：切换单个段落的 auto/manual 状态
@@ -536,7 +540,7 @@ class Lisun_Manual_Translate {
                 'methods'  => 'POST',
                 'callback' => [__CLASS__, 'rest_toggle_block_lock'],
                 'permission_callback' => function () {
-                    return current_user_can('edit_posts');
+                    return current_user_can('manage_options');
                 },
             ]);
             // 页面级锁定：整篇英文锁定/解锁（方案 A）
@@ -544,7 +548,7 @@ class Lisun_Manual_Translate {
                 'methods'  => 'POST',
                 'callback' => [__CLASS__, 'rest_toggle_page_lock'],
                 'permission_callback' => function () {
-                    return current_user_can('edit_posts');
+                    return current_user_can('manage_options');
                 },
             ]);
         });
@@ -3057,6 +3061,7 @@ class Lisun_Manual_Translate {
                 'chars'             => self::$deepl_chars_used,
                 'segments'          => $segments_count,
                 'verification'      => $verification,
+                'local_updated'     => true,
                 'pushed'            => false,
                 'push_msg'          => $push_result->get_error_message(),
             ];
@@ -3115,6 +3120,19 @@ class Lisun_Manual_Translate {
             (bool) self::$force_retranslate
         );
         if (is_wp_error($result)) {
+            $retry_codes = ['v2_source_changed', 'v2_revision_conflict', 'v2_source_conflict'];
+            if (in_array($result->get_error_code(), $retry_codes, true)) {
+                // 源文/revision 在翻译期间被并发更新：不是发布失败，
+                // 让 worker 重新入队读取最新源文，不能用旧结果覆盖新版本。
+                Lisun_Manual_Translate_Log::add([
+                    'zh_page_id' => $post_id,
+                    'status' => 'failed',
+                    'duration' => microtime(true) - $start_time,
+                    'chars' => 0,
+                    'error_msg' => '[V2 conflict] ' . $result->get_error_message(),
+                ]);
+                return $result;
+            }
             update_post_meta($post_id, '_lisun_manual_sync_status', 'failed');
             Lisun_Manual_V2_Repository::update_document_state($post_id, 'failed', null, $result->get_error_message());
             Lisun_Manual_Translate_Log::add([
@@ -3142,6 +3160,27 @@ class Lisun_Manual_Translate {
             || strpos($content, 'lisun-v2-unit:') !== false
             || preg_match('/data-lisun-(?:term|occurrence)-id/i', $content)) {
             return new WP_Error('v2_internal_marker_leak', 'V2 内部标记未完全移除，未保存和推送');
+        }
+        // 长 API 调用期间中文源文可能又被保存。发布前重新读数据库，
+        // 不允许旧 worker 用旧内容 hash 的译文覆盖新 revision/远程。
+        $planned_source_hash = (string) ($result['source_hash'] ?? '');
+        if ($planned_source_hash !== '') {
+            clean_post_cache($post_id);
+            $fresh = get_post($post_id);
+            if (!$fresh) {
+                return new WP_Error('v2_source_missing', '中文源文已不存在，旧译文未发布');
+            }
+            $current_source_hash = Lisun_Manual_V2_Repository::source_hash(
+                (string) $fresh->post_content,
+                (string) $fresh->post_title
+            );
+            if (!hash_equals($planned_source_hash, $current_source_hash)) {
+                return new WP_Error(
+                    'v2_source_changed',
+                    '中文源文在翻译期间已变化，旧译文未发布，已安排重新翻译',
+                    ['retry' => true]
+                );
+            }
         }
 
         $backup = self::get_translation_backup($post_id);
@@ -3343,6 +3382,9 @@ class Lisun_Manual_Translate {
         $source_plain = trim(wp_strip_all_tags($source));
         $translated_plain = trim(wp_strip_all_tags($translated));
         if ($source_plain === '') return true;
+        if (strpos($translated, 'TRANSLATION FAILED') !== false) {
+            return new WP_Error('translation_failed_placeholder', '翻译结果仍包含失败占位内容，已停止保存和远程推送');
+        }
 
         $source_chars = preg_match_all('/[\p{L}\p{N}]/u', $source_plain, $unused);
         $translated_chars = preg_match_all('/[\p{L}\p{N}]/u', $translated_plain, $unused);
@@ -3699,6 +3741,9 @@ class Lisun_Manual_Translate {
         self::$current_job_id = intval($job->id);
 
         $post_id = intval($job->post_id);
+        if (class_exists('Lisun_Manual_V2_Google_Glossary')) {
+            Lisun_Manual_V2_Google_Glossary::reset_cache();
+        }
         self::debug_log('worker job START job=' . intval($job->id)
             . ' post=' . $post_id . ' action=' . (string) $job->action);
 
@@ -3716,11 +3761,9 @@ class Lisun_Manual_Translate {
             return ['job_id' => $job->id, 'post_id' => $post_id, 'status' => 'skipped'];
         }
 
-        // 任务类型白名单。action=push 的纯推送任务已随「保存即推送」一起下线，
-        // 但历史记录可能还留在队列里：不拦的话它会落到下面的 else 分支被当成
-        // 一次完整翻译执行——静默消耗翻译额度、改写已有译文，失败时还会把本来
-        // 已经 synced 的页面标成失败。这里按无效任务归档，不碰页面状态。
-        if (!in_array((string) $job->action, ['translate', 'retranslate', 'glossary_apply'], true)) {
+        // 任务类型白名单。push 仍然用于「只换图不重译」的自动推送；
+        // 未列入的历史/未知任务才按无效归档，避免落入 else 被当成完整翻译。
+        if (!in_array((string) $job->action, ['translate', 'retranslate', 'glossary_apply', 'push'], true)) {
             $wpdb->update($table, [
                 'status'      => 'done',
                 'error_msg'   => 'unsupported action, skipped',
@@ -3900,6 +3943,32 @@ class Lisun_Manual_Translate {
                         . ' post=' . $post_id . ' message=' . $warning_result['message']);
                     return ['job_id' => $job->id, 'post_id' => $post_id, 'status' => 'done'];
                 }
+                // 并发更新导致的版本冲突允许自动重试一次：重新入队后
+                // worker 会重新 get_post() 并读取最新 revision/源文。
+                $conflict_codes = ['v2_source_changed', 'v2_revision_conflict', 'v2_source_conflict'];
+                if (in_array((string) ($error_data['code'] ?? ''), $conflict_codes, true)) {
+                    $previous_result = json_decode((string) ($job->result_json ?? ''), true);
+                    if (empty($previous_result['v2_conflict_retry'])) {
+                        $retry_payload = [
+                            'v2_conflict_retry' => true,
+                            'code' => (string) ($error_data['code'] ?? ''),
+                            'message' => $display_error,
+                        ];
+                        $wpdb->update($table, [
+                            'status' => 'pending',
+                            'error_msg' => '',
+                            'result_json' => wp_json_encode($retry_payload),
+                            'updated_at' => current_time('mysql'),
+                        ], ['id' => $job->id]);
+                        set_transient("lisun_trans_{$post_id}", [
+                            'step' => 'queued', 'stage' => 'queued', 'progress' => 2,
+                            'msg' => '源文或术语版本在翻译期间变化，正在自动重新处理…', 'time' => time(),
+                        ], 600);
+                        self::debug_log('worker job RETRY_CONFLICT job=' . intval($job->id)
+                            . ' post=' . $post_id . ' code=' . (string) ($error_data['code'] ?? ''));
+                        return ['job_id' => $job->id, 'post_id' => $post_id, 'status' => 'pending_retry'];
+                    }
+                }
                 // Surface the exact local-vs-DeepL term mismatch in the page
                 // error instead of forcing the operator to open trace files.
                 $occurrence_details = [];
@@ -3962,7 +4031,9 @@ class Lisun_Manual_Translate {
             // must be converted into a queue failure instead of being marked
             // done (otherwise the glossary UI treats it as applied).
             $result_array = is_array($result) ? $result : [];
-            $local_only = !empty($result_array['local_updated']) && empty($result_array['pushed']);
+            // V1 的推送失败返回普通数组（pushed=false），并不总带
+            // local_updated；任何显式的 pushed=false 都不能落进成功分支。
+            $local_only = array_key_exists('pushed', $result_array) && empty($result_array['pushed']);
             if ($local_only) {
                 $push_message = (string) (($result_array['push_msg'] ?? '') ?: ($result_array['message'] ?? '远程英文站推送失败，本地译文已更新但尚未推送'));
                 $result_array['code'] = 'push_failed';
@@ -4067,6 +4138,9 @@ class Lisun_Manual_Translate {
             ], 300);
             return ['job_id' => $job->id, 'post_id' => $post_id, 'status' => 'failed'];
         } finally {
+            if (class_exists('Lisun_Manual_V2_Google_Glossary')) {
+                Lisun_Manual_V2_Google_Glossary::reset_cache();
+            }
             self::release_worker_slot();
             self::$current_job_id = 0;
         }
@@ -4153,7 +4227,7 @@ class Lisun_Manual_Translate {
             . ' preferred_post=' . absint($preferred_post_id)
             . ' force=' . ($force ? 'yes' : 'no')
             . ' url=' . $worker_url);
-        $body = ['_wpnonce' => wp_create_nonce('wp_rest')];
+        $body = ['_wpnonce' => wp_create_nonce('wp_rest'), 'token' => self::create_worker_token()];
         if ($loop) $body['max_jobs'] = 0;
         if ($loop) $body['max_minutes'] = 25;
         if (absint($preferred_post_id) > 0) $body['post_id'] = absint($preferred_post_id);
@@ -4181,6 +4255,24 @@ class Lisun_Manual_Translate {
     /** Public entry point for glossary batches; use the loop worker, not one-job worker. */
     public static function trigger_queue_worker($preferred_post_id = 0) {
         return self::trigger_worker(true, $preferred_post_id, true);
+    }
+
+    /** Short-lived HMAC used only for the loopback queue worker trigger. */
+    private static function create_worker_token($ttl = 120) {
+        $expires = time() + max(30, (int) $ttl);
+        $sig = hash_hmac('sha256', 'lisun_manual_worker|' . $expires, wp_salt('auth'));
+        return $expires . '|' . $sig;
+    }
+
+    /** Worker endpoints must not be anonymously callable. */
+    private static function verify_worker_request($request) {
+        if (current_user_can('manage_options')) return true;
+        $token = (string) ($request ? $request->get_param('token') : '');
+        if (!preg_match('/^(\d+)\|([a-f0-9]{64})$/', $token, $m)) return false;
+        $expires = (int) $m[1];
+        if ($expires < time() || $expires > time() + 600) return false;
+        $expected = hash_hmac('sha256', 'lisun_manual_worker|' . $expires, wp_salt('auth'));
+        return hash_equals($expected, $m[2]);
     }
 
     // ==================== REST: 翻译接口 ====================
@@ -4638,6 +4730,22 @@ class Lisun_Manual_Translate {
 
 
     /**
+     * Whether $target_id is actually the local English draft belonging to
+     * source post $source_id. Deleting arbitrary post IDs from a stale/crafted
+     * meta value is never acceptable.
+     */
+    private static function is_local_translation_target($source_id, $target_id) {
+        $source_id = absint($source_id);
+        $target_id = absint($target_id);
+        if (!$source_id || !$target_id) return false;
+        $target = get_post($target_id);
+        if (!$target || $target->post_type !== 'manual') return false;
+        if (get_post_meta($target_id, '_lisun_manual_lang', true) !== 'en') return false;
+        $source_ref = (string) get_post_meta($target_id, '_lisun_manual_source_id', true);
+        return $source_ref === '' || $source_ref === (string) $source_id;
+    }
+
+    /**
      * REST: 删除译文
      */
     public static function rest_delete_translation($request) {
@@ -4645,10 +4753,18 @@ class Lisun_Manual_Translate {
         if (!$post_id) {
             return new WP_REST_Response(['success' => false, 'data' => ['message' => '缺少页面 ID']], 200);
         }
+        $source = get_post($post_id);
+        if (!$source || $source->post_type !== 'manual') {
+            return new WP_REST_Response(['success' => false, 'data' => ['message' => '页面不存在或类型错误']], 200);
+        }
 
-        $target_id = get_post_meta($post_id, '_lisun_manual_target_id', true);
+        $target_id = absint(get_post_meta($post_id, '_lisun_manual_target_id', true));
         if ($target_id) {
-            wp_delete_post($target_id, true);
+            $target_exists = (bool) get_post($target_id);
+            if ($target_exists && !self::is_local_translation_target($post_id, $target_id)) {
+                return new WP_REST_Response(['success' => false, 'data' => ['message' => '关联的本地译文元数据无效，未删除任何文章。']], 200);
+            }
+            if ($target_exists) wp_delete_post($target_id, true);
         }
 
         delete_post_meta($post_id, '_lisun_manual_target_id');
@@ -4657,7 +4773,10 @@ class Lisun_Manual_Translate {
 
         $remote_id = get_post_meta($post_id, '_lisun_manual_remote_id', true);
         if ($remote_id) {
-            Lisun_Manual_Sync::delete_remote($remote_id, true);
+            $deleted = Lisun_Manual_Sync::delete_remote($remote_id, true);
+            if (is_wp_error($deleted)) {
+                return new WP_REST_Response(['success' => false, 'data' => ['message' => '本地译文已删除，但远程译文删除失败：' . $deleted->get_error_message() . '。远端 ID 已保留，可重试。']], 200);
+            }
             delete_post_meta($post_id, '_lisun_manual_remote_id');
         }
 
@@ -4989,34 +5108,22 @@ class Lisun_Manual_Translate {
             $result = self::translate_with_overflow_protection($segments[$i], $i, $total);
 
             if (is_wp_error($result)) {
-                // 严格 HTML 模式不能把失败段落替换成中文失败标记。
                 error_log('LISUN Manual: segment ' . ($i+1) . '/' . $total . ' FAILED: ' . $result->get_error_message());
-                if (self::uses_strict_deepl_html()) return $result;
-                $translated_parts[$i] = "\n<!-- ⚠ TRANSLATION FAILED — original Chinese below -->\n" . $segments[$i] . "\n<!-- /TRANSLATION FAILED -->\n";
-                continue;
+                // 任一段失败都不能保存半成品或把中文原文当英文发布。
+                return $result;
             }
 
             $translated_parts[$i] = $result['text'];
             $total_prompt += $result['prompt_tokens'];
             $total_completion += $result['completion_tokens'];
 
-            // finish_reason=length → 溢出保护未解决，强制对半拆分重试
+            // 递归溢出保护若仍未解决长度截断，整次翻译失败；绝不使用截断文本。
             if (($result['finish_reason'] ?? 'stop') === 'length') {
-                if (self::uses_strict_deepl_html()) {
-                    return new WP_Error('deepl_html_oversize', 'HTML 分段超过 DeepL 可处理大小，未进行非法硬切，请缩短该 HTML 块后重试');
-                }
-                error_log('LISUN Manual: segment ' . ($i+1) . '/' . $total . ' still truncated after overflow protection, force-splitting...');
-                $half = intval(mb_strlen($segments[$i]) / 2);
-                if ($half >= 100) {
-                    $left  = self::translate_with_overflow_protection(mb_substr($segments[$i], 0, $half), $i, $total);
-                    $right = self::translate_with_overflow_protection(mb_substr($segments[$i], $half), $i, $total);
-                    if (!is_wp_error($left) && !is_wp_error($right)) {
-                        $translated_parts[$i] = $left['text'] . "\n" . $right['text'];
-                        $total_prompt     += ($left['prompt_tokens'] ?? 0) + ($right['prompt_tokens'] ?? 0);
-                        $total_completion += ($left['completion_tokens'] ?? 0) + ($right['completion_tokens'] ?? 0);
-                        error_log('LISUN Manual: force-split succeeded for segment ' . ($i+1));
-                    }
-                }
+                error_log('LISUN Manual: segment ' . ($i+1) . '/' . $total . ' still truncated after overflow protection');
+                return new WP_Error(
+                    'translation_truncated',
+                    '第 ' . ($i + 1) . ' 段翻译被截断且无法安全拆分，已停止保存和推送'
+                );
             }
 
             // 每完成一段立即保存断点（含源内容哈希，供续传时校验）
@@ -5071,13 +5178,10 @@ class Lisun_Manual_Translate {
             $retry = self::translate_with_overflow_protection($segments[$i], $i, $total);
 
             if (is_wp_error($retry) || preg_match('/[\x{4e00}-\x{9fff}]{2,}/u', $retry['text'] ?? '')) {
-                if (self::uses_strict_deepl_html()) {
-                    return is_wp_error($retry)
-                        ? $retry
-                        : new WP_Error('deepl_html_residual_chinese', 'HTML 译文仍包含中文，已停止保存和推送，请重试');
-                }
-                // 重译仍失败或仍残留中文：打可见标记，不再静默
-                $translated_parts[$i] = "\n<!-- ⚠ TRANSLATION FAILED — original Chinese below -->\n" . $segments[$i] . "\n<!-- /TRANSLATION FAILED -->\n";
+                // 重译仍失败或仍残留中文：整篇失败，不能保存/推送带中文的原稿。
+                return is_wp_error($retry)
+                    ? $retry
+                    : new WP_Error('translation_residual_chinese', '译文仍包含中文，已停止保存和推送，请重试');
             } else {
                 $translated_parts[$i] = $retry['text'];
                 $total_prompt     += $retry['prompt_tokens'] ?? 0;
@@ -5990,14 +6094,18 @@ class Lisun_Manual_Translate {
             error_log('LISUN Manual: segment overflow (finish_reason=length), splitting...');
             $mid = self::find_split_point($text);
             if ($mid < 100 || $mid > mb_strlen($text) - 100) {
-                error_log('LISUN Manual: cannot split segment, returning truncated');
-                return $result;
+                error_log('LISUN Manual: cannot split truncated segment');
+                return new WP_Error(
+                    'translation_truncated_unresolvable',
+                    '翻译返回长度截断且无法安全拆分，已停止保存和推送'
+                );
             }
 
             $left  = self::translate_with_overflow_protection(mb_substr($text, 0, $mid), $index, $total);
             $right = self::translate_with_overflow_protection(mb_substr($text, $mid), $index, $total);
 
-            if (is_wp_error($left) || is_wp_error($right)) return $result;
+            if (is_wp_error($left)) return $left;
+            if (is_wp_error($right)) return $right;
 
             return [
                 'text'              => $left['text'] . "\n" . $right['text'],
@@ -10223,10 +10331,18 @@ EOT;
         if (!$post_id) {
             wp_send_json_error(['message' => __('缺少页面 ID', 'lisun-manual')]);
         }
+        $source = get_post($post_id);
+        if (!$source || $source->post_type !== 'manual') {
+            wp_send_json_error(['message' => __('页面不存在或类型错误', 'lisun-manual')]);
+        }
 
-        $target_id = get_post_meta($post_id, '_lisun_manual_target_id', true);
+        $target_id = absint(get_post_meta($post_id, '_lisun_manual_target_id', true));
         if ($target_id) {
-            wp_delete_post($target_id, true); // 永久删除本地英文页面
+            $target_exists = (bool) get_post($target_id);
+            if ($target_exists && !self::is_local_translation_target($post_id, $target_id)) {
+                wp_send_json_error(['message' => __('关联的本地译文元数据无效，未删除任何文章。', 'lisun-manual')]);
+            }
+            if ($target_exists) wp_delete_post($target_id, true); // 永久删除本地英文页面
         }
 
         delete_post_meta($post_id, '_lisun_manual_target_id');
@@ -10236,7 +10352,10 @@ EOT;
         // 如果有远程站也尝试删除（传远程站 ID，非本地 ID）
         $remote_id = get_post_meta($post_id, '_lisun_manual_remote_id', true);
         if ($remote_id) {
-            Lisun_Manual_Sync::delete_remote($remote_id, true);
+            $deleted = Lisun_Manual_Sync::delete_remote($remote_id, true);
+            if (is_wp_error($deleted)) {
+                wp_send_json_error(['message' => '本地译文已删除，但远程译文删除失败：' . $deleted->get_error_message() . '。远端 ID 已保留，可重试。']);
+            }
             delete_post_meta($post_id, '_lisun_manual_remote_id');
         }
 

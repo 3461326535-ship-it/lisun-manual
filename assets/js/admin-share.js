@@ -3,6 +3,7 @@ jQuery(function ($) {
     var $root = $('#lisun-share');
     var nonce = $root.attr('data-nonce');
     var LISUN_PWD_PREFIX = $root.attr('data-prefix');
+    var manualFallbackUrl = $root.attr('data-manual-url') || (window.location.origin + '/manual/');
     // ====== 产品型号多选（AJAX 搜索，只读不可新建） ======
     var allTags = [];
     var selectedModels = [];
@@ -161,7 +162,7 @@ jQuery(function ($) {
     // ====== 复制链接 ======
     $root.on('click', '.lisun-copy-auth-url', function () {
         var btn = $(this);
-        var url = btn.data('url') || '<?php echo esc_js(home_url('/manual/')); ?>';
+        var url = btn.data('url') || manualFallbackUrl;
         var orig = btn.text();
         if (navigator.clipboard) {
             navigator.clipboard.writeText(url).then(function () {
@@ -184,7 +185,7 @@ jQuery(function ($) {
     // ====== 一次复制链接、账号、密码 ======
     $root.on('click', '.lisun-copy-all', function () {
         var btn = $(this);
-        var url = btn.data('url') || '<?php echo esc_js(home_url('/manual/')); ?>';
+        var url = btn.data('url') || manualFallbackUrl;
         var username = btn.data('username') || '';
         var password = btn.attr('data-password') || '';
         if (!password) {
@@ -430,6 +431,10 @@ jQuery(function ($) {
 
     function refreshAccounts(y) {
         logs.loaded = false;
+        // Renaming/deleting an account changes its resolved log owner name.
+        // Do not leave the log tab filtering on the old username.
+        logs.filters = {};
+        logs.form.reset();
         if (logs.request) logs.request.abort();
         load(accounts, y);
     }

@@ -14,6 +14,8 @@ class Lisun_Manual_Glossary_Apply {
     const TABLE_VERSION = '2';
     private static $latest_cache = [];
     private static $list_state_cache = null;
+    /** Re-entrant per-batch advisory lock bookkeeping (batch_id => depth). */
+    private static $job_locks = [];
 
     public static function init() {
         add_action('wp_ajax_lisun_glossary_impact_preview', [__CLASS__, 'ajax_preview']);
@@ -848,6 +850,64 @@ class Lisun_Manual_Glossary_Apply {
     public static function record_job_result($batch_id, $post_id, $term_id, $mode, $status, $result = [], $error = '') {
         $batch_id = sanitize_text_field($batch_id);
         if ($batch_id === '') return;
+        // Workers for the same batch run in parallel (up to three processes).
+        // details_json is one read-modify-write column, so without a
+        // cross-process lock the last writer silently drops the other
+        // workers' application rows. Serialize the whole cycle per batch with
+        // a MySQL advisory lock and always release it.
+        if (!self::acquire_batch_write_lock($batch_id)) {
+            // Do not write a partial JSON snapshot when the lock could not be
+            // obtained; the queue row still carries the authoritative result,
+            // so hydrate_applications() can surface it later.
+            self::log('record_job_result: could not acquire batch lock ' . $batch_id);
+            return;
+        }
+        try {
+            self::record_job_result_unlocked($batch_id, $post_id, $term_id, $mode, $status, $result, $error);
+        } finally {
+            self::release_batch_write_lock($batch_id);
+        }
+    }
+
+    /**
+     * GET_LOCK is connection-scoped and re-entrant per connection in MySQL
+     * 5.7+; additionally track a request-level depth so a nested call in the
+     * same PHP request only releases on the outermost return.
+     */
+    private static function acquire_batch_write_lock($batch_id) {
+        if (!empty(self::$job_locks[$batch_id])) {
+            self::$job_locks[$batch_id]++;
+            return true;
+        }
+        global $wpdb;
+        if (!is_object($wpdb) || !method_exists($wpdb, 'get_var')) {
+            // Unit tests / non-MySQL stubs have no server connection to lock.
+            self::$job_locks[$batch_id] = 1;
+            return true;
+        }
+        $lock_name = self::batch_write_lock_name($batch_id);
+        $got = $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, %d)', $lock_name, 20));
+        if ((string) $got !== '1') return false;
+        self::$job_locks[$batch_id] = 1;
+        return true;
+    }
+
+    private static function release_batch_write_lock($batch_id) {
+        if (empty(self::$job_locks[$batch_id])) return;
+        self::$job_locks[$batch_id]--;
+        if (self::$job_locks[$batch_id] > 0) return;
+        unset(self::$job_locks[$batch_id]);
+        global $wpdb;
+        if (!is_object($wpdb) || !method_exists($wpdb, 'get_var')) return;
+        $wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)', self::batch_write_lock_name($batch_id)));
+    }
+
+    private static function batch_write_lock_name($batch_id) {
+        // MySQL lock names are limited to 64 characters.
+        return 'lisun_gloss_job_' . substr(md5((string) $batch_id), 0, 40);
+    }
+
+    private static function record_job_result_unlocked($batch_id, $post_id, $term_id, $mode, $status, $result = [], $error = '') {
         $batch = self::get_batch($batch_id);
         if (!$batch) return;
 
@@ -953,6 +1013,17 @@ class Lisun_Manual_Glossary_Apply {
                 }, $error_occurrences));
             }
         }
+        // Re-read the row right before the merge. Besides picking up nested
+        // calls in this same request (the request-level lock is re-entrant),
+        // this keeps the read-modify-write window as short as possible.
+        $fresh_batch = self::get_batch($batch_id);
+        if ($fresh_batch) {
+            $batch = $fresh_batch;
+            $details = json_decode((string) ($batch['details_json'] ?? ''), true);
+            $details = is_array($details) ? $details : [];
+            $applications = is_array($details['applications'] ?? null) ? $details['applications'] : [];
+        }
+
         // Preserve the preview-time hit audit in the immutable application
         // record so later reviews can see which hits were not applied.
         foreach ((array) ($details['candidates'] ?? []) as $candidate) {
@@ -1144,8 +1215,18 @@ class Lisun_Manual_Glossary_Apply {
             if ($legacy_term_fallback && !self::batch_matches_term_snapshot($row, $term_id)) {
                 continue;
             }
-            self::sync_batch_status((string) ($row['batch_id'] ?? ''));
-            $row = self::get_batch((string) ($row['batch_id'] ?? '')) ?: $row;
+            $batch_id = (string) ($row['batch_id'] ?? '');
+            $row_status = (string) ($row['status'] ?? '');
+            // history() is also used by read-only previews. Only a batch that
+            // is still running can change state, so do not re-query the queue
+            // or rewrite updated_at for terminal batches here.
+            if (!in_array($row_status, ['done', 'finished_with_errors', 'failed'], true)) {
+                $synced_status = self::sync_batch_status($batch_id);
+                if (is_string($synced_status) && $synced_status !== '' && $synced_status !== $row_status) {
+                    $row['status'] = $synced_status;
+                    $row['updated_at'] = current_time('mysql');
+                }
+            }
             $details = json_decode((string) ($row['details_json'] ?? ''), true);
             $details = is_array($details) ? $details : [];
             $details['applications'] = self::hydrate_applications(
@@ -1933,8 +2014,54 @@ class Lisun_Manual_Glossary_Apply {
 
     /** Lightweight per-term status for the Glossary list. */
     public static function latest_for_term($term_id) {
+        $term_id = (string) $term_id;
         if (isset(self::$latest_cache[$term_id])) return self::$latest_cache[$term_id];
-        $rows = self::list_term_batches((string) $term_id);
+        $rows = self::list_term_batches($term_id);
+        return self::latest_row_for_term($term_id, $rows);
+    }
+
+    /**
+     * Batch form used by the paginated Glossary list. The recent-window
+     * snapshot index is loaded once per request and all terms on the page are
+     * fetched by one indexed "term_id IN (...)" query instead of an unbounded
+     * JSON-heavy query per row. Results have the same shape as
+     * latest_for_term().
+     *
+     * @param array $term_ids
+     * @return array term_id => summary|null
+     */
+    public static function latest_for_terms($term_ids) {
+        $term_ids = array_values(array_unique(array_filter(array_map('strval', (array) $term_ids), 'strlen')));
+        $missing = [];
+        foreach ($term_ids as $term_id) {
+            if (!array_key_exists($term_id, self::$latest_cache)) $missing[] = $term_id;
+        }
+        if ($missing) {
+            self::prefetch_list_state();
+            $terms_by_id = Lisun_Manual_Glossary::get_by_id();
+            $exact_by_term = self::list_batches_for_terms($missing);
+            foreach ($missing as $term_id) {
+                $current_term = $terms_by_id[$term_id] ?? null;
+                $rows = self::merge_list_term_rows(
+                    $term_id,
+                    $exact_by_term[$term_id] ?? [],
+                    $current_term
+                );
+                self::$latest_cache[$term_id] = self::latest_row_for_term($term_id, $rows, $current_term);
+            }
+        }
+        $result = [];
+        foreach ($term_ids as $term_id) {
+            $result[$term_id] = self::$latest_cache[$term_id] ?? null;
+        }
+        return $result;
+    }
+
+    /** Shared implementation for the single-term and batched list lookups. */
+    private static function latest_row_for_term($term_id, $rows, $current_term = false) {
+        if ($current_term === false) {
+            $current_term = Lisun_Manual_Glossary::get_by_id()[(string) $term_id] ?? null;
+        }
         $row = $rows[0] ?? null;
         if ($row && !empty($row['batch_id'])
             && in_array((string) ($row['status'] ?? ''), ['queued', 'processing', 'running'], true)) {
@@ -1949,11 +2076,10 @@ class Lisun_Manual_Glossary_Apply {
         // 旧批次仍然是历史记录，但不再代表当前术语已应用；显示为待重新
         // 应用，避免用户看到“已完成”却无法判断为什么需要再次处理。
         if ($row && in_array((string) ($row['status'] ?? ''), ['done', 'finished_with_errors'], true)) {
-            $current = Lisun_Manual_Glossary::get_by_id()[(string) $term_id] ?? null;
             $snapshot = self::batch_term_snapshot($row);
-            if (is_array($current) && $snapshot
+            if (is_array($current_term) && $snapshot
                 && !self::same_term_snapshot(
-                    self::normalize_term_snapshot($current),
+                    self::normalize_term_snapshot($current_term),
                     self::normalize_term_snapshot($snapshot, false)
                 )) {
                 $row['status_before_term_change'] = (string) $row['status'];
@@ -1985,7 +2111,6 @@ class Lisun_Manual_Glossary_Apply {
         // list cannot resurrect the batch total (for example, 4 after one
         // of 4 articles was undone).
         if ($row) {
-            $current_term = Lisun_Manual_Glossary::get_by_id()[(string) $term_id] ?? null;
             $current_applied_count = self::list_current_applied_count($rows, self::normalize_term_snapshot($current_term));
             $row['current_applied_count'] = $current_applied_count;
             if ($current_applied_count === 0
@@ -2023,27 +2148,62 @@ class Lisun_Manual_Glossary_Apply {
 
     /** Keep the indexed, unbounded ID lookup and merge recent legacy snapshots before deduplication. */
     private static function list_term_batches($term_id) {
+        self::prefetch_list_state();
         global $wpdb;
         $select = 'SELECT batch_id, term_id, status, total_jobs, skipped_jobs, details_json, created_at, updated_at
                    FROM ' . self::table_name();
-        if (self::$list_state_cache === null) {
-            self::$list_state_cache = [];
-            $recent = $wpdb->get_results($select . ' ORDER BY created_at DESC LIMIT 1000', ARRAY_A);
-            foreach ((array) $recent as $row) {
-                $key = self::list_snapshot_key(self::batch_term_snapshot($row));
-                if ($key !== '') self::$list_state_cache[$key][$row['batch_id']] = $row;
-            }
-            unset($recent);
-        }
-        $term = Lisun_Manual_Glossary::get_by_id()[$term_id] ?? null;
-        $key = self::list_snapshot_key($term);
         $exact = $wpdb->get_results($wpdb->prepare(
             $select . ' WHERE term_id = %s ORDER BY created_at DESC',
-            $term_id
+            (string) $term_id
         ), ARRAY_A);
+        $term = Lisun_Manual_Glossary::get_by_id()[(string) $term_id] ?? null;
+        return self::merge_list_term_rows((string) $term_id, (array) $exact, $term);
+    }
+
+    /** Load the shared recent-window snapshot index once per request. */
+    private static function prefetch_list_state() {
+        if (self::$list_state_cache !== null) return;
+        global $wpdb;
+        self::$list_state_cache = [];
+        $recent = $wpdb->get_results(
+            'SELECT batch_id, term_id, status, total_jobs, skipped_jobs, details_json, created_at, updated_at
+             FROM ' . self::table_name() . ' ORDER BY created_at DESC LIMIT 1000',
+            ARRAY_A
+        );
+        foreach ((array) $recent as $row) {
+            $key = self::list_snapshot_key(self::batch_term_snapshot($row));
+            if ($key !== '') self::$list_state_cache[$key][$row['batch_id']] = $row;
+        }
+    }
+
+    /** One query for every term_id on the current page. */
+    private static function list_batches_for_terms($term_ids) {
+        global $wpdb;
+        $term_ids = array_values(array_filter(array_map('strval', (array) $term_ids), 'strlen'));
+        $by_term = [];
+        if (!$term_ids) return $by_term;
+        $placeholders = implode(', ', array_fill(0, count($term_ids), '%s'));
+        $rows = $wpdb->get_results($wpdb->prepare(
+            'SELECT batch_id, term_id, status, total_jobs, skipped_jobs, details_json, created_at, updated_at
+             FROM ' . self::table_name() . ' WHERE term_id IN (' . $placeholders . ') ORDER BY created_at DESC',
+            ...$term_ids
+        ), ARRAY_A);
+        foreach ((array) $rows as $row) {
+            $by_term[(string) $row['term_id']][] = $row;
+        }
+        return $by_term;
+    }
+
+    /** Merge exact-ID rows with legacy batches matched by the zh/en snapshot. */
+    private static function merge_list_term_rows($term_id, $exact, $term) {
         $rows = [];
-        foreach ((array) $exact as $row) $rows[$row['batch_id']] = $row;
-        $rows += self::$list_state_cache[$key] ?? [];
+        foreach ((array) $exact as $row) {
+            if (isset($row['batch_id'])) $rows[$row['batch_id']] = $row;
+        }
+        $key = self::list_snapshot_key($term);
+        if ($key !== '' && !empty(self::$list_state_cache[$key])) {
+            $rows += self::$list_state_cache[$key];
+        }
         usort($rows, function ($a, $b) {
             return strcmp((string) $b['created_at'], (string) $a['created_at']);
         });
@@ -2078,8 +2238,12 @@ class Lisun_Manual_Glossary_Apply {
     /** Count the newest effective state per article without hydrating queue rows or V2 revisions. */
     private static function list_current_applied_count($rows, $current_snapshot) {
         $global_undo = [];
-        foreach ((array) $rows as $row) {
+        $decoded_rows = [];
+        $post_ids = [];
+        foreach ((array) $rows as $row_index => $row) {
             $details = json_decode((string) ($row['details_json'] ?? ''), true);
+            $details = is_array($details) ? $details : [];
+            $decoded_rows[$row_index] = $details;
             foreach ((array) ($details['undone_posts'] ?? []) as $post_id => $marker) {
                 if (!is_array($marker) || empty($marker['undone'])) continue;
                 $post_id = (string) absint($post_id);
@@ -2088,13 +2252,21 @@ class Lisun_Manual_Glossary_Apply {
                     'batch_id' => (string) ($marker['batch_id'] ?? ($row['batch_id'] ?? '')),
                 ];
             }
+            foreach (self::batch_applications($row, $details) as $app) {
+                $app_post_id = (int) ($app['post_id'] ?? 0);
+                if ($app_post_id > 0) $post_ids[$app_post_id] = true;
+            }
         }
+        // The batch JSON is not the only place an undo can be recorded. The
+        // authoritative article-level index (and the older per-post history
+        // metas) must be honoured here too, otherwise the list says "N 篇"
+        // while history/preview consider those articles undone.
+        $post_undo = self::preload_post_undo_markers(array_keys($post_ids));
 
         $seen = [];
         $count = 0;
-        foreach ((array) $rows as $row) {
-            $details = json_decode((string) ($row['details_json'] ?? ''), true);
-            $details = is_array($details) ? $details : [];
+        foreach ((array) $rows as $row_index => $row) {
+            $details = $decoded_rows[$row_index] ?? [];
             foreach (self::batch_applications($row, $details) as $app) {
                 $post_id = (int) ($app['post_id'] ?? 0);
                 if ($post_id <= 0 || isset($seen[$post_id])) continue;
@@ -2107,6 +2279,17 @@ class Lisun_Manual_Glossary_Apply {
                     $app_revision = (int) ($app['applied_revision_id'] ?? 0);
                     $same_revision = $marker_revision > 0 && $app_revision > 0 && $marker_revision === $app_revision;
                     if ($same_batch || $same_revision) $undone = true;
+                }
+                foreach ((array) ($post_undo[$post_id] ?? []) as $marker) {
+                    $same_batch = (string) ($marker['batch_id'] ?? '') !== ''
+                        && (string) $marker['batch_id'] === (string) ($row['batch_id'] ?? '');
+                    $marker_revision = (int) ($marker['applied_revision_id'] ?? 0);
+                    $app_revision = (int) ($app['applied_revision_id'] ?? 0);
+                    $same_revision = $marker_revision > 0 && $app_revision > 0 && $marker_revision === $app_revision;
+                    if ($same_batch || $same_revision) {
+                        $undone = true;
+                        break;
+                    }
                 }
                 $status = (string) ($app['status'] ?? 'done');
                 $local_only = self::application_is_local_only($app);
@@ -2129,6 +2312,34 @@ class Lisun_Manual_Glossary_Apply {
         }
 
         return $count;
+    }
+
+    /**
+     * Read the article-level undo index and legacy per-post histories for a
+     * set of posts. One bulk meta-cache prime avoids a query per article.
+     */
+    private static function preload_post_undo_markers($post_ids) {
+        if (empty($post_ids) || !function_exists('get_post_meta')) return [];
+        $post_ids = array_values(array_map('intval', (array) $post_ids));
+        if (function_exists('update_meta_cache')) update_meta_cache('post', $post_ids);
+        $markers = [];
+        foreach ($post_ids as $post_id) {
+            if ($post_id <= 0) continue;
+            $undo_index = get_post_meta($post_id, '_lisun_manual_glossary_undo_index', true);
+            foreach ((array) $undo_index as $term_markers) {
+                foreach ((array) $term_markers as $marker) {
+                    if (is_array($marker) && !empty($marker['undone'])) $markers[$post_id][] = $marker;
+                }
+            }
+            foreach (['_lisun_manual_glossary_apply_history', '_lisun_manual_v2_glossary_apply_history'] as $history_key) {
+                foreach ((array) get_post_meta($post_id, $history_key, true) as $legacy_record) {
+                    if (is_array($legacy_record) && !empty($legacy_record['undone'])) {
+                        $markers[$post_id][] = $legacy_record;
+                    }
+                }
+            }
+        }
+        return $markers;
     }
 
     private static function list_snapshot_key($snapshot) {
@@ -2872,6 +3083,15 @@ class Lisun_Manual_Glossary_Apply {
 
     private static function set_batch_status($batch_id, $status) {
         global $wpdb;
+        // No-op when the status is unchanged, so a read-only preview (or
+        // repeated status polling) cannot refresh updated_at / “应用时间”.
+        // This single conditional UPDATE is cheaper than SELECT + UPDATE and
+        // never changes the timestamp of an already-terminal batch.
+        $sql = 'UPDATE ' . self::table_name() . ' SET status = %s, updated_at = %s WHERE batch_id = %s AND status <> %s';
+        if (is_object($wpdb) && method_exists($wpdb, 'query')) {
+            $wpdb->query($wpdb->prepare($sql, $status, current_time('mysql'), $batch_id, $status));
+            return;
+        }
         $wpdb->update(self::table_name(), ['status' => $status, 'updated_at' => current_time('mysql')], ['batch_id' => $batch_id]);
     }
 
