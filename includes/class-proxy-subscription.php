@@ -302,7 +302,7 @@ class Lisun_Manual_Proxy_Subscription {
             'method'    => strtoupper((string) $method),
             'headers'   => $headers,
             'timeout'   => 15,
-            'sslverify' => false,
+            'sslverify' => self::controller_should_verify_ssl($controller),
         ];
         if ($body !== null) {
             $args['headers']['Content-Type'] = 'application/json';
@@ -662,11 +662,30 @@ class Lisun_Manual_Proxy_Subscription {
             'headers' => $headers,
             'body' => wp_json_encode(['path' => '', 'payload' => '']),
             'timeout' => 15,
-            'sslverify' => false,
+            'sslverify' => self::controller_should_verify_ssl($controller),
         ]);
         if (is_wp_error($response)) return ['ok' => false, 'message' => $response->get_error_message()];
         $code = (int) wp_remote_retrieve_response_code($response);
         return $code >= 200 && $code < 300 ? ['ok' => true, 'message' => 'HTTP ' . $code] : ['ok' => false, 'message' => 'HTTP ' . $code];
+    }
+
+    /**
+     * 回环控制器（默认 http://127.0.0.1:9090）通常是本机 Mihomo，
+     * 允许自签证书；任何远端 HTTPS 控制器一律保持证书校验。
+     * 可用 lisun_manual_proxy_controller_sslverify 过滤器显式覆盖。
+     */
+    private static function controller_should_verify_ssl($controller) {
+        $host = function_exists('wp_parse_url')
+            ? (string) wp_parse_url($controller, PHP_URL_HOST)
+            : (string) parse_url($controller, PHP_URL_HOST);
+        $host = strtolower(trim($host, '[]'));
+        $is_loopback = in_array($host, ['localhost', '127.0.0.1', '::1'], true)
+            || (bool) preg_match('/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/', $host);
+        $verify = !$is_loopback;
+        if (function_exists('apply_filters')) {
+            $verify = (bool) apply_filters('lisun_manual_proxy_controller_sslverify', $verify, $controller);
+        }
+        return $verify;
     }
 
     public static function render_admin_script() {

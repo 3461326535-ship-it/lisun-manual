@@ -14,6 +14,8 @@ class Lisun_Manual_Glossary {
 
     /** Deleted terms remain recoverable for 30 days. */
     private const TRASH_RETENTION_DAYS = 30;
+    /** Timeout for the Google Sheets sync subprocess (seconds). */
+    const SHEETS_SYNC_TIMEOUT_SECONDS = 120;
 
     // 术语类别（稳定 slug，UI 层映射中文；不再复用 note 字段）。
     const CATEGORY_MANUAL = 'manual';
@@ -30,18 +32,11 @@ class Lisun_Manual_Glossary {
     /** 详情页“仅本次翻译使用”的临时术语选择，transient 前缀。 */
     const POST_TERM_OVERRIDE_PREFIX = 'lisun_post_term_tmp_';
 
-    /** 将术语同步诊断写入与翻译诊断相同的 uploads/lisun-debug.log。 */
+    /** 术语同步诊断复用翻译模块的私有站点日志（脱敏 + webroot 外目录）。 */
     private static function debug_log($message) {
-        $uploads = function_exists('wp_upload_dir') ? wp_upload_dir() : [];
-        $base = !empty($uploads['basedir'])
-            ? $uploads['basedir']
-            : (defined('WP_CONTENT_DIR') ? WP_CONTENT_DIR : sys_get_temp_dir());
-        $path = rtrim($base, '/\\') . '/lisun-debug.log';
-        $line = '[' . current_time('mysql') . '] ' . (string) $message . PHP_EOL;
-        if (function_exists('wp_json_encode')) {
-            $line = function_exists('iconv') ? (@iconv('UTF-8', 'UTF-8//IGNORE', $line) ?: $line) : $line;
+        if (class_exists('Lisun_Manual_Translate') && method_exists('Lisun_Manual_Translate', 'diagnostic_log')) {
+            Lisun_Manual_Translate::diagnostic_log('[glossary] ' . (string) $message);
         }
-        @file_put_contents($path, $line, FILE_APPEND | LOCK_EX);
     }
 
     /**
@@ -2393,26 +2388,61 @@ class Lisun_Manual_Glossary {
     }
 
     /**
+     * Private per-site directory for raw DeepL traces: the same private root
+     * as the diagnostic log, never the public uploads tree.
+     */
+    public static function get_deepl_trace_dir() {
+        if (class_exists('Lisun_Manual_Translate')
+            && is_callable(['Lisun_Manual_Translate', 'get_debug_log_dir'])) {
+            $base = (string) Lisun_Manual_Translate::get_debug_log_dir();
+            if ($base !== '') return rtrim($base, '/\\') . '/deepl-trace';
+        }
+        $root = '';
+        if (defined('WP_CONTENT_DIR') && WP_CONTENT_DIR) {
+            $root = dirname((string) WP_CONTENT_DIR, 2) . '/.lisun-manual-private';
+        } elseif (defined('ABSPATH') && ABSPATH) {
+            $root = dirname(rtrim((string) ABSPATH, '/\\')) . '/.lisun-manual-private';
+        }
+        $install = defined('ABSPATH') && ABSPATH
+            ? str_replace('\\', '/', rtrim((string) ABSPATH, '/\\')) : '';
+        $blog_id = function_exists('get_current_blog_id') ? (int) get_current_blog_id() : 1;
+        $site_key = substr(hash('sha256', $install . '|blog:' . $blog_id), 0, 16);
+        $root = rtrim((string) $root, '/\\');
+        $base = $root !== ''
+            ? $root . '/' . $site_key . '/logs'
+            : rtrim(sys_get_temp_dir(), '/\\') . '/lisun-manual-private-logs/' . $site_key . '/logs';
+        return rtrim($base, '/\\') . '/deepl-trace';
+    }
+
+    /**
      * 逐字节保存 DeepL 翻译请求/响应正文。文件不包含 Authorization 或代理密钥。
      * request 与 response 共用同一 trace id，便于一一核对。
+     * 新 trace 只写私有站点目录；写入失败返回空串，绝不回退公开 uploads。
      */
     private static function write_deepl_trace($suffix, $bytes, $context = [], $trace_id = '') {
-        $uploads = function_exists('wp_upload_dir') ? wp_upload_dir() : [];
-        $base = !empty($uploads['basedir'])
-            ? $uploads['basedir']
-            : (defined('WP_CONTENT_DIR') ? WP_CONTENT_DIR : sys_get_temp_dir());
-        $dir = rtrim($base, '/\\') . '/lisun-deepl-trace';
-        $created = function_exists('wp_mkdir_p') ? wp_mkdir_p($dir) : (@mkdir($dir, 0755, true) || is_dir($dir));
+        $dir = self::get_deepl_trace_dir();
+        $created = function_exists('wp_mkdir_p') ? wp_mkdir_p($dir) : (@mkdir($dir, 0700, true) || is_dir($dir));
         if (!$created) {
             self::debug_log('DeepL raw trace create failed dir=' . $dir
                 . ' parent_writable=' . (is_writable(dirname($dir)) ? 'yes' : 'no'));
             return '';
         }
+        @chmod($dir, 0700);
+        $trace_parent = dirname($dir);
+        @chmod($trace_parent, 0700);
+        $site_hash_dir = dirname($trace_parent);
+        $private_root = dirname($site_hash_dir);
+        if (basename($private_root) === '.lisun-manual-private') {
+            @chmod($site_hash_dir, 0700);
+            @chmod($private_root, 0700);
+        }
         if (!file_exists($dir . '/.htaccess')) {
             @file_put_contents($dir . '/.htaccess', "Require all denied\nDeny from all\n", LOCK_EX);
+            @chmod($dir . '/.htaccess', 0600);
         }
         if (!file_exists($dir . '/index.php')) {
             @file_put_contents($dir . '/index.php', "<?php http_response_code(404); exit;\n", LOCK_EX);
+            @chmod($dir . '/index.php', 0600);
         }
 
         if ($trace_id === '') {
@@ -2434,6 +2464,7 @@ class Lisun_Manual_Glossary {
                 . ' dir_writable=' . (is_writable($dir) ? 'yes' : 'no'));
             return '';
         }
+        @chmod($path, 0600);
 
         $manifest = date('c')
             . "\t" . $trace_id
@@ -2442,6 +2473,7 @@ class Lisun_Manual_Glossary {
             . "\tsha256=" . hash('sha256', (string) $bytes)
             . PHP_EOL;
         @file_put_contents($dir . '/manifest.log', $manifest, FILE_APPEND | LOCK_EX);
+        @chmod($dir . '/manifest.log', 0600);
         self::debug_log('DeepL raw trace id=' . $trace_id
             . ' type=' . $safe_suffix
             . ' bytes=' . strlen((string) $bytes)
@@ -2544,13 +2576,122 @@ class Lisun_Manual_Glossary {
     }
 
 
+    /**
+     * Run a command with proc_open and capture both output streams safely.
+     *
+     * Child stdout/stderr go to private temp files rather than pipes. This is
+     * the portable equivalent of non-blocking duplex polling: a child that
+     * writes >64KB to stderr can never block before stdout is drained. The
+     * child is terminated after the timeout and proc_close() always reaps it.
+     *
+     * @return array{stdout:string,stderr:string,exit_code:int,timed_out:bool,spawned:bool}
+     */
+    public static function run_process_with_capture($command, $cwd = null, $env = null, $timeout_seconds = 120) {
+        $result = [
+            'stdout' => '',
+            'stderr' => '',
+            'exit_code' => -1,
+            'timed_out' => false,
+            'spawned' => false,
+        ];
+        if (!function_exists('proc_open')) return $result;
+
+        $tmp_dir = rtrim((string) sys_get_temp_dir(), '/\\');
+        if ($tmp_dir === '') return $result;
+        $stdout_file = @tempnam($tmp_dir, 'lisun-sync-out-');
+        $stderr_file = @tempnam($tmp_dir, 'lisun-sync-err-');
+        if (!$stdout_file || !$stderr_file) {
+            if ($stdout_file) @unlink($stdout_file);
+            if ($stderr_file) @unlink($stderr_file);
+            return $result;
+        }
+        @chmod($stdout_file, 0600);
+        @chmod($stderr_file, 0600);
+
+        $descriptors = [
+            0 => ['pipe', 'r'],
+            1 => ['file', $stdout_file, 'w'],
+            2 => ['file', $stderr_file, 'w'],
+        ];
+        // bypass_shell keeps the direct child on Windows so proc_terminate()
+        // can actually stop the PHP/Python process instead of only cmd.exe.
+        $options = (DIRECTORY_SEPARATOR === '\\') ? ['bypass_shell' => true] : null;
+        // On POSIX a string command normally runs under /bin/sh -c. Replacing
+        // the shell with the actual command via exec makes proc_terminate()
+        // stop the Python process rather than only its shell wrapper.
+        if (DIRECTORY_SEPARATOR !== '\\') $command = 'exec ' . $command;
+        $pipes = [];
+        $process = @proc_open($command, $descriptors, $pipes, $cwd, $env, $options);
+        if (!is_resource($process)) {
+            @unlink($stdout_file);
+            @unlink($stderr_file);
+            return $result;
+        }
+        $result['spawned'] = true;
+        if (isset($pipes[0]) && is_resource($pipes[0])) fclose($pipes[0]);
+
+        $timeout_seconds = (float) $timeout_seconds;
+        if ($timeout_seconds <= 0) $timeout_seconds = 120.0;
+        $deadline = microtime(true) + $timeout_seconds;
+        $exit_code = -1;
+        $timed_out = false;
+        $status = null;
+
+        while (true) {
+            $status = @proc_get_status($process);
+            if (is_array($status) && empty($status['running'])) {
+                $code = isset($status['exitcode']) ? (int) $status['exitcode'] : -1;
+                if ($code >= 0) $exit_code = $code;
+                break;
+            }
+            if (microtime(true) >= $deadline) {
+                $timed_out = true;
+                break;
+            }
+            usleep(10000);
+        }
+
+        if ($timed_out) {
+            @proc_terminate($process);
+            $wait_until = microtime(true) + 2.0;
+            do {
+                usleep(10000);
+                $status = @proc_get_status($process);
+                if (!is_array($status) || empty($status['running'])) break;
+            } while (microtime(true) < $wait_until);
+            if (is_array($status) && !empty($status['running'])) {
+                @proc_terminate($process, 9);
+                usleep(100000);
+            }
+        }
+
+        if (is_array($status) && empty($status['running'])
+            && isset($status['exitcode']) && (int) $status['exitcode'] >= 0) {
+            $exit_code = (int) $status['exitcode'];
+        }
+        $closed = @proc_close($process);
+        if (!$timed_out && $exit_code < 0 && is_int($closed) && $closed >= 0) $exit_code = $closed;
+
+        $stdout = @file_get_contents($stdout_file);
+        $stderr = @file_get_contents($stderr_file);
+        $result['stdout'] = is_string($stdout) ? $stdout : '';
+        $result['stderr'] = is_string($stderr) ? $stderr : '';
+        $result['timed_out'] = $timed_out;
+        $result['exit_code'] = $timed_out ? 124 : $exit_code;
+        @unlink($stdout_file);
+        @unlink($stderr_file);
+        return $result;
+    }
+
     public static function ajax_sync_from_sheets() {
         self::check_nonce();
         $script = LISUN_MANUAL_PATH . "sync_glossary.py";
         if (!file_exists($script)) {
             wp_send_json_error(["message" => "脚本不存在: " . $script]);
         }
-        set_time_limit(120);
+        // Give the helper's own 120s timeout enough head-room to terminate,
+        // reap and return the structured error before PHP kills the request.
+        set_time_limit(self::SHEETS_SYNC_TIMEOUT_SECONDS + 15);
         $output = []; $ret = 0;
 
         // 只给 Google Sheets 同步脚本设置代理，不修改 WordPress 全局网络请求。
@@ -2600,30 +2741,32 @@ class Lisun_Manual_Glossary {
             }
         }
 
+        $sync_timed_out = false;
         // 优先使用 proc_open 捕获 stdout/stderr；部分宝塔 PHP 环境会禁用 exec()。
         if (function_exists('proc_open')) {
-            $descriptors = [
-                0 => ['pipe', 'r'],
-                1 => ['pipe', 'w'],
-                2 => ['pipe', 'w'],
-            ];
-            $process = @proc_open($command, $descriptors, $pipes, dirname($script), $process_env);
-
-            if (!is_resource($process)) {
+            $sync_timeout = self::SHEETS_SYNC_TIMEOUT_SECONDS;
+            $captured = self::run_process_with_capture(
+                $command,
+                dirname($script),
+                $process_env,
+                $sync_timeout
+            );
+            if (empty($captured['spawned'])) {
                 $output[] = '无法启动 Python 进程，请检查 PHP-FPM 的 proc_open 权限。';
                 $ret = 127;
             } else {
-                fclose($pipes[0]);
-                $stdout = stream_get_contents($pipes[1]);
-                $stderr = stream_get_contents($pipes[2]);
-                fclose($pipes[1]);
-                fclose($pipes[2]);
-                $ret = proc_close($process);
-                $combined = trim($stdout . ($stderr !== '' ? "\n" . $stderr : ''));
+                $ret = (int) $captured['exit_code'];
+                $combined = trim($captured['stdout']
+                    . ($captured['stderr'] !== '' ? "\n" . $captured['stderr'] : ''));
                 $output = array_merge(
                     [$python_log_line],
                     $combined === '' ? [] : preg_split('/\r?\n/', $combined)
                 );
+                if (!empty($captured['timed_out'])) {
+                    $sync_timed_out = true;
+                    $ret = 124;
+                    self::debug_log('glossary sheets sync timeout after ' . (int) $sync_timeout . ' seconds');
+                }
             }
         } elseif (function_exists('exec')) {
             // 兼容 proc_open 不可用的旧环境，通过 env 命令给子进程注入代理。
@@ -2641,6 +2784,14 @@ class Lisun_Manual_Glossary {
         }
 
         $log = implode("\n", $output);
+        if ($sync_timed_out) {
+            wp_send_json_error([
+                'code' => 'glossary_sync_timeout',
+                'message' => 'Google Sheets 同步超时（' . self::SHEETS_SYNC_TIMEOUT_SECONDS . ' 秒），已终止 Python 进程。',
+                'log' => $log,
+            ]);
+            return;
+        }
         if ($ret !== 0) {
             wp_send_json_error(["message" => "脚本执行失败 (exit=" . $ret . ")", "log" => $log]);
         }

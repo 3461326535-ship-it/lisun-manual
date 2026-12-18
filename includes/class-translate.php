@@ -295,52 +295,165 @@ class Lisun_Manual_Translate {
         return true;
     }
 
+    /** Stable per-install/per-blog key for private log fallback directories. */
+    private static function debug_log_site_key() {
+        $install = defined('ABSPATH') && ABSPATH
+            ? str_replace('\\', '/', rtrim((string) ABSPATH, '/\\'))
+            : '';
+        $blog_id = function_exists('get_current_blog_id') ? (int) get_current_blog_id() : 1;
+        return substr(hash('sha256', $install . '|blog:' . $blog_id), 0, 16);
+    }
+
     /**
-     * 诊断日志：写入 uploads/lisun-debug.log，不依赖 PHP error_log 配置。
-     * 宝塔上 error_log 常写到 PHP-FPM 日志而非站点 .log，导致排查困难；
-     * 这里固定写到 uploads 目录，路径稳定可查。
+     * Private log directory (never the public WP uploads / WP_CONTENT_DIR).
+     *
+     * Default: Lisun_Manual_Import::get_private_docx_dir() . 'logs/' so the
+     * path is already isolated by installation path and blog ID. The import
+     * class may not be loaded in small CLI/tests, in which case we reproduce
+     * the same site-key layout. Override with LISUN_MANUAL_DEBUG_LOG_DIR
+     * (alias LISUN_MANUAL_LOG_DIR) or filter lisun_manual_debug_log_dir.
+     */
+    public static function get_debug_log_dir() {
+        $default_root = '';
+        if (class_exists('Lisun_Manual_Import') && is_callable(['Lisun_Manual_Import', 'get_private_docx_dir'])) {
+            $default_root = (string) Lisun_Manual_Import::get_private_docx_dir();
+        }
+        if ($default_root === '') {
+            if (defined('WP_CONTENT_DIR') && WP_CONTENT_DIR) {
+                $default_root = dirname((string) WP_CONTENT_DIR, 2) . '/.lisun-manual-private';
+            } elseif (defined('ABSPATH') && ABSPATH) {
+                $default_root = dirname(rtrim((string) ABSPATH, '/\\')) . '/.lisun-manual-private';
+            }
+            $default_root = rtrim((string) $default_root, '/\\');
+            if ($default_root !== '') $default_root .= '/' . self::debug_log_site_key();
+        }
+
+        $dir = $default_root !== '' ? rtrim($default_root, '/\\') . '/logs' : '';
+        foreach (['LISUN_MANUAL_DEBUG_LOG_DIR', 'LISUN_MANUAL_LOG_DIR'] as $constant) {
+            if (defined($constant) && constant($constant)) {
+                $dir = (string) constant($constant);
+                break;
+            }
+        }
+        if (function_exists('apply_filters')) {
+            foreach (['lisun_manual_debug_log_dir', 'lisun_manual_log_dir'] as $hook) {
+                $filtered = apply_filters($hook, $dir);
+                if (is_string($filtered) && $filtered !== '') $dir = $filtered;
+            }
+        }
+        $dir = rtrim((string) $dir, '/\\');
+        if ($dir === '') {
+            // Last-resort private location. A public uploads path is never used.
+            $dir = rtrim(sys_get_temp_dir(), '/\\') . '/lisun-manual-private-logs/' . self::debug_log_site_key();
+        }
+        return $dir;
+    }
+
+    public static function get_debug_log_path() {
+        return self::get_debug_log_dir() . '/lisun-debug.log';
+    }
+
+    private static function get_debug_log_fallback_dir() {
+        $tmp = trim((string) sys_get_temp_dir());
+        if ($tmp === '') return '';
+        return rtrim($tmp, '/\\') . '/lisun-manual-private-logs/' . self::debug_log_site_key();
+    }
+
+    private static function ensure_debug_log_dir($dir) {
+        if (!is_string($dir) || $dir === '') return false;
+        if (!is_dir($dir)) {
+            $made = function_exists('wp_mkdir_p') ? wp_mkdir_p($dir) : @mkdir($dir, 0700, true);
+            if (!$made && !is_dir($dir)) return false;
+        }
+        @chmod($dir, 0700);
+        // On first use wp_mkdir_p() may have created the per-site parent and
+        // .lisun-manual-private with the process umask; tighten those too.
+        if (basename($dir) === 'logs'
+            && basename(dirname(dirname($dir))) === '.lisun-manual-private') {
+            @chmod(dirname($dir), 0700);
+            @chmod(dirname(dirname($dir)), 0700);
+        }
+        return is_dir($dir);
+    }
+
+    /** Short, non-reversible summary for potentially sensitive log values. */
+    public static function debug_value_summary($value) {
+        $value = (string) $value;
+        $chars = function_exists('mb_strlen') ? mb_strlen($value, 'UTF-8') : strlen($value);
+        return 'chars=' . $chars . ' sha256=' . substr(hash('sha256', $value), 0, 16);
+    }
+
+    /**
+     * Defense-in-depth for the shared diagnostic entry point. Call sites must
+     * still prefer IDs/counts/hashes, but accidental preview/body fields are
+     * redacted and very long messages become length + hash only.
+     */
+    public static function sanitize_debug_log_message($message) {
+        $message = self::sanitize_debug_utf8((string) $message);
+        $message = str_replace(["\r\n", "\r", "\n"], ' ', $message);
+
+        $redacted = preg_replace_callback(
+            '/(?<![A-Za-z0-9_])(in|out|raw|value|input|output|source|source_preview|input_preview|processed_preview|response_preview|raw_preview|body|content|text|title)=(?:"((?:[^"\\\\]|\\\\.)*)"|\'((?:[^\'\\\\]|\\\\.)*)\')/i',
+            function ($m) {
+                $value = isset($m[2]) && $m[2] !== '' ? $m[2] : (string) ($m[3] ?? '');
+                return $m[1] . '="' . self::debug_value_summary($value) . '"';
+            },
+            $message
+        );
+        if (is_string($redacted)) $message = $redacted;
+
+        // Unquoted source=<snippet> from older callers (keep following fields).
+        $redacted = preg_replace_callback(
+            '/(?<![A-Za-z0-9_])source=(?![\'"])(.*?)(?=\s+[A-Za-z_][A-Za-z0-9_]*=|$)/i',
+            function ($m) { return 'source=' . self::debug_value_summary($m[1]); },
+            $message
+        );
+        if (is_string($redacted)) $message = $redacted;
+
+        // Raw HTTP response bodies (class-sync diagnostic_log) run to the end.
+        $redacted = preg_replace('/\sbody=.*$/i', ' body=[redacted]', $message);
+        if (is_string($redacted)) $message = $redacted;
+
+        // Never persist credential-looking values even if a future caller slips.
+        $redacted = preg_replace(
+            '/((?:password|passwd|pwd|api[_-]?key|consumer[_-]?key|access[_-]?key|private[_-]?key|key|secret|token|nonce|authorization)\s*[=:]\s*)(?:"[^"]*"|\'[^\']*\'|[^\s,;]+)/i',
+            '$1[redacted]',
+            $message
+        );
+        if (is_string($redacted)) $message = $redacted;
+
+        $length = function_exists('mb_strlen') ? mb_strlen($message, 'UTF-8') : strlen($message);
+        if ($length > 1200) {
+            return '[redacted long diagnostic message] ' . self::debug_value_summary($message);
+        }
+        return $message;
+    }
+
+    /**
+     * Private diagnostics log. Never falls back to WP uploads or
+     * WP_CONTENT_DIR. On total failure error_log gets a short notice only.
      */
     private static function debug_log($msg) {
-        static $dir = null;
-        if ($dir === null) {
-            $up = function_exists('wp_upload_dir') ? wp_upload_dir() : [];
-            $dir = !empty($up['basedir']) ? $up['basedir'] : (defined('WP_CONTENT_DIR') ? WP_CONTENT_DIR : sys_get_temp_dir());
-        }
-        $path = rtrim($dir, '/\\') . '/lisun-debug.log';
-        $msg = self::sanitize_debug_utf8((string) $msg);
+        $msg = self::sanitize_debug_log_message((string) $msg);
         $line = '[' . current_time('Y-m-d H:i:s') . '] ' . $msg . "\n";
 
-        // 旧日志可能已经被非法字节污染。写入新日志时顺便修复，
-        // 否则宝塔/文件管理器仍会提示“文件编码不被兼容”。
-        $existing = @file_get_contents($path);
-        if (is_string($existing) && $existing !== '' && preg_match('//u', $existing) !== 1) {
-            $existing = self::sanitize_debug_utf8($existing);
-            @file_put_contents($path, $existing, LOCK_EX);
-        }
-        // 不再静默吞掉写入失败。翻译进程可能正常完成，但如果 uploads
-        // 不可写，之前所有诊断信息都会消失，导致只能看到“翻译日志”而看不到
-        // Worker/DeepL 中间进度。
-        $written = false;
-        $attempted = [$path];
-        if (defined('WP_CONTENT_DIR')) {
-            $attempted[] = rtrim(WP_CONTENT_DIR, '/\\') . '/lisun-debug.log';
-        }
-        $attempted[] = rtrim(sys_get_temp_dir(), '/\\') . '/lisun-debug.log';
+        $candidates = [self::get_debug_log_dir()];
+        $fallback = self::get_debug_log_fallback_dir();
+        if ($fallback !== '' && $fallback !== $candidates[0]) $candidates[] = $fallback;
 
-        foreach (array_unique($attempted) as $candidate) {
+        $written = false;
+        foreach (array_unique($candidates) as $dir) {
+            if (!self::ensure_debug_log_dir($dir)) continue;
+            $candidate = rtrim($dir, '/\\') . '/lisun-debug.log';
             $bytes = @file_put_contents($candidate, $line, FILE_APPEND | LOCK_EX);
             if ($bytes !== false) {
+                @chmod($candidate, 0600);
                 $written = true;
                 break;
             }
         }
-
-        // 文件日志全部不可写时，交给 PHP-FPM error_log，至少保留诊断信息，
-        // 并明确打印尝试过的路径和当前进程身份，避免再次“无输出”。
         if (!$written) {
-            $identity = function_exists('posix_geteuid') ? (' uid=' . (int) posix_geteuid()) : '';
-            error_log('LISUN Manual debug_log WRITE_FAILED paths=' . implode(',', array_unique($attempted))
-                . $identity . ' message=' . trim($line));
+            error_log('LISUN Manual debug log write failed: private log directory unavailable');
         }
     }
 
@@ -689,7 +802,7 @@ class Lisun_Manual_Translate {
             // 图片数量对不上时无法按顺序定位，交回原有逻辑：标记待翻译，等人工处理。
             self::debug_log('images sync skipped post=' . (int) $post_id
                 . ' reason=' . (is_wp_error($media_sync)
-                    ? $media_sync->get_error_code() . ': ' . $media_sync->get_error_message()
+                    ? $media_sync->get_error_code() . ': ' . self::debug_value_summary($media_sync->get_error_message())
                     : (string) ($media_sync['reason'] ?? 'unknown')));
         }
 
@@ -1520,7 +1633,8 @@ class Lisun_Manual_Translate {
             $endpoint = (string) wp_parse_url($request_url, PHP_URL_PATH);
             self::$last_llm_error = 'API 返回错误：' . mb_substr($api_message, 0, 300)
                 . '（端点：' . ($endpoint ?: $request_url) . '）';
-            error_log('LISUN Manual call_llm: ' . self::$last_llm_error . ' body=' . substr($response_body, 0, 500));
+            error_log('LISUN Manual call_llm: ' . self::sanitize_debug_log_message(self::$last_llm_error)
+                . ' body=' . self::debug_value_summary($response_body));
             return null;
         }
         if ($is_gemini_native) {
@@ -1541,7 +1655,6 @@ class Lisun_Manual_Translate {
         }
 
         if (empty($raw)) {
-            $body_preview = substr($response_body, 0, 500);
             if ($is_gemini_native && is_array($data)) {
                 $finish_reason = $data['candidates'][0]['finishReason'] ?? '';
                 $block_reason = $data['promptFeedback']['blockReason'] ?? '';
@@ -1552,7 +1665,8 @@ class Lisun_Manual_Translate {
             } else {
                 self::$last_llm_error = 'API 返回中没有可用的文本内容';
             }
-            error_log('LISUN Manual call_llm: empty or missing content. HTTP body preview: ' . $body_preview);
+            error_log('LISUN Manual call_llm: empty or missing content. HTTP body '
+                . self::debug_value_summary($response_body));
             return null;
         }
 
@@ -1861,7 +1975,7 @@ class Lisun_Manual_Translate {
         $anchor_scan_content = $anchored_content;
         $has_anchor = (bool) preg_match('/data-lisun-term-id\s*=\s*["\'][^"\']+["\']/i', $anchor_scan_content);
         self::debug_log('glossary reapply scan post=' . $zh_post_id
-            . ' source=' . $content_source
+            . ' source_kind=' . $content_source
             . ' has_anchor=' . ($has_anchor ? 'yes' : 'no')
             . ' backup_known=' . $backup_known_anchor_count
             . ' local_known=' . $local_known_anchor_count
@@ -1963,7 +2077,8 @@ class Lisun_Manual_Translate {
                 if (is_wp_error($local_update)) {
                     self::debug_log('glossary reapply local update failed post=' . $zh_post_id
                         . ' target_id=' . (int) $local_en_id
-                        . ' error="' . $local_update->get_error_message() . '"');
+                        . ' code=' . $local_update->get_error_code()
+                        . ' error=' . self::debug_value_summary($local_update->get_error_message()));
                     return new WP_Error('local_translation_update_failed', '本地英文副本更新失败，未推送：' . $local_update->get_error_message());
                 }
                 $local_after_update = get_post($local_en_id);
@@ -1997,7 +2112,7 @@ class Lisun_Manual_Translate {
             self::debug_log('glossary reapply remote push failed post=' . $zh_post_id
                 . ' target_id=' . (int) $local_en_id
                 . ' code=' . $push_result->get_error_code()
-                . ' error="' . $push_result->get_error_message() . '"');
+                . ' error=' . self::debug_value_summary($push_result->get_error_message()));
             update_post_meta($zh_post_id, '_lisun_manual_sync_status', 'push_failed');
             Lisun_Manual_Translate_Log::add([
                 'zh_page_id' => $zh_post_id, 'en_page_id' => 0,
@@ -2697,7 +2812,7 @@ class Lisun_Manual_Translate {
 
         // 翻译只使用当前 WordPress 文章的标题和正文。
         // 文章导入完成后，DOCX 只是历史附件，不再参与翻译，避免旧文档标题覆盖当前文章标题。
-        self::debug_log('translate_post START post=' . $post_id . ' source=wordpress_post');
+        self::debug_log('translate_post START post=' . $post_id . ' source_kind=wordpress_post');
 
         // V2 is deliberately routed before every V1 segmentation/anchor method.
         // Turning the setting off returns immediately to the untouched V1 path.
@@ -2914,7 +3029,8 @@ class Lisun_Manual_Translate {
         if (is_wp_error($content_guard)) {
             update_post_meta($post_id, '_lisun_manual_sync_status', 'failed');
             self::debug_log('translation content guard failed post=' . $post_id
-                . ' error="' . $content_guard->get_error_message() . '"');
+                . ' code=' . $content_guard->get_error_code()
+                . ' error=' . self::debug_value_summary($content_guard->get_error_message()));
             Lisun_Manual_Translate_Log::add([
                 'zh_page_id' => $post_id, 'en_page_id' => 0,
                 'status' => 'failed', 'duration' => microtime(true) - $start_time,
@@ -2936,7 +3052,7 @@ class Lisun_Manual_Translate {
         self::debug_log('local English title payload post=' . $post_id
             . ' chars=' . mb_strlen($en_title)
             . ' utf8=' . (preg_match('//u', $en_title) === 1 ? 'yes' : 'no')
-            . ' value="' . mb_substr($en_title, 0, 120) . '"');
+            . ' title=' . self::debug_value_summary($en_title));
 
         // 标题和 SEO 是纯文本字段；兼容保留旧备份键，但值中绝不保存 span。
         $en_title_anchored = self::strip_glossary_anchors($en_title);
@@ -3996,7 +4112,7 @@ class Lisun_Manual_Translate {
                     ], 300);
                     set_transient("lisun_trans_result_{$post_id}", $warning_result, 300);
                     self::debug_log('worker job DONE_WITH_WARNING job=' . intval($job->id)
-                        . ' post=' . $post_id . ' message=' . $warning_result['message']);
+                        . ' post=' . $post_id . ' message=' . self::debug_value_summary($warning_result['message']));
                     return ['job_id' => $job->id, 'post_id' => $post_id, 'status' => 'done'];
                 }
                 // 并发更新导致的版本冲突允许自动重试一次：重新入队后
@@ -4078,7 +4194,8 @@ class Lisun_Manual_Translate {
                 set_transient("lisun_trans_result_{$post_id}", ['error' => $display_error], 300);
                 self::debug_log('worker job FAILED job=' . intval($job->id)
                     . ' post=' . $post_id . ' page_status=' . $page_status
-                    . ' error=' . $display_error);
+                    . ' code=' . (string) ($error_data['code'] ?? '')
+                    . ' error=' . self::debug_value_summary($display_error));
                 return ['job_id' => $job->id, 'post_id' => $post_id, 'status' => 'failed'];
             }
 
@@ -4119,7 +4236,7 @@ class Lisun_Manual_Translate {
                 ], 300);
                 set_transient("lisun_trans_result_{$post_id}", $result_array, 300);
                 self::debug_log('worker job PUSH FAILED job=' . intval($job->id)
-                    . ' post=' . $post_id . ' error=' . $result_array['message']);
+                    . ' post=' . $post_id . ' error=' . self::debug_value_summary($result_array['message']));
                 return ['job_id' => $job->id, 'post_id' => $post_id, 'status' => 'failed'];
             }
 
@@ -4160,7 +4277,8 @@ class Lisun_Manual_Translate {
             return ['job_id' => $job->id, 'post_id' => $post_id, 'status' => 'done'];
         } catch (\Throwable $e) {
             self::debug_log('worker job EXCEPTION job=' . intval($job->id)
-                . ' post=' . $post_id . ' error=' . $e->getMessage());
+                . ' post=' . $post_id . ' exception=' . get_class($e)
+                . ' error=' . self::debug_value_summary($e->getMessage()));
             $wpdb->update($table, [
                 'status'     => 'failed',
                 'error_msg'  => $e->getMessage(),
@@ -4287,6 +4405,18 @@ class Lisun_Manual_Translate {
         if ($loop) $body['max_jobs'] = 0;
         if ($loop) $body['max_minutes'] = 25;
         if (absint($preferred_post_id) > 0) $body['post_id'] = absint($preferred_post_id);
+        // Loopback connects to 127.0.0.1 while sending the site's Host header;
+        // that cannot match the certificate name, so TLS verification stays on
+        // for every explicitly configured (including remote) worker URL.
+        $worker_sslverify = $trigger_route !== 'loopback';
+        if (function_exists('apply_filters')) {
+            $worker_sslverify = (bool) apply_filters(
+                'lisun_manual_worker_trigger_sslverify',
+                $worker_sslverify,
+                $worker_url,
+                $trigger_route
+            );
+        }
         $response = wp_remote_post($worker_url, [
             'body'      => wp_json_encode($body),
             'headers'   => $headers,
@@ -4294,13 +4424,13 @@ class Lisun_Manual_Translate {
             'timeout'   => self::WORKER_TRIGGER_TIMEOUT,
             'blocking'  => false,
             'redirection'=> 0,
-            'sslverify' => false,
+            'sslverify' => $worker_sslverify,
         ]);
 
         if (is_wp_error($response)) {
             delete_transient($cooldown_key);
             self::debug_log('worker trigger FAILED route=' . $trigger_route
-                . ' error=' . $response->get_error_message());
+                . ' error=' . self::debug_value_summary($response->get_error_message()));
             return false;
         }
 
@@ -7642,8 +7772,8 @@ RULES:
                 . ' index=' . $index
                 . ' input_visible_chars=' . $input_visible_chars
                 . ' processed_visible_chars=' . $source_visible_chars
-                . ' input_preview=' . wp_json_encode(mb_substr($input_plain, 0, 200), JSON_UNESCAPED_UNICODE)
-                . ' processed_preview=' . wp_json_encode(mb_substr($source_plain, 0, 200), JSON_UNESCAPED_UNICODE));
+                . ' input=' . self::debug_value_summary($input_plain)
+                . ' processed=' . self::debug_value_summary($source_plain));
             return new WP_Error('deepl_html_preprocess_lost_text',
                 '插件在生成中文术语锚点时丢失了正文（原文可见字符 ' . $input_visible_chars
                 . '，处理后 ' . $source_visible_chars . '），请求尚未发送到 DeepL。已停止保存和推送');
@@ -7651,10 +7781,10 @@ RULES:
         // 只有属性、图片或空标签的片段不含可见正文，不应发送给 DeepL。
         if ($source_plain === '') {
             $skip_diag = 'DeepL [' . $index . '/' . $total . '] HTML skipped empty markup'
-                . ' post=' . (self::$progress_post_id ?: 0)
-                . ' input="' . mb_substr(wp_strip_all_tags((string) $text), 0, 80) . '"';
+                . ' post=' . (self::$progress_post_id ?: 0);
             error_log('LISUN Manual: ' . $skip_diag);
-            self::debug_log($skip_diag . ' raw=' . wp_json_encode(mb_substr((string) $text, 0, 300), JSON_UNESCAPED_UNICODE));
+            self::debug_log($skip_diag . ' input=' . self::debug_value_summary(wp_strip_all_tags((string) $text))
+                . ' raw=' . self::debug_value_summary((string) $text));
             return [
                 'text'              => $text,
                 'prompt_tokens'     => 0,
@@ -7711,11 +7841,11 @@ RULES:
                     'tag_handling' => 'xml',
                     'tag_handling_version' => 'v2',
                     'source_chars' => $plain_length,
-                    'source_preview' => mb_substr($source_plain, 0, 200),
+                    'source_digest' => substr(hash('sha256', (string) $source_plain), 0, 16),
                 ], JSON_UNESCAPED_UNICODE)
                 . ' response_keys=' . wp_json_encode(is_array($payload) ? array_keys($payload) : [])
                 . ' translations_count=' . count($translations)
-                . ' raw_preview=' . wp_json_encode($response['raw_preview'] ?? '', JSON_UNESCAPED_UNICODE));
+                . ' raw=' . self::debug_value_summary($response['raw_preview'] ?? ''));
             self::debug_log('DeepL HTML validation failed post=' . (self::$progress_post_id ?: 0)
                 . ' index=' . $index . ' reason=empty_translation');
             $response_reason = count($translations) !== 1
@@ -7747,7 +7877,7 @@ RULES:
                 . ' reason=empty_translation'
                 . ' source_chars=' . $plain_length
                 . ' response_bytes=' . strlen((string) $translated_html)
-                . ' response_preview=' . wp_json_encode(mb_substr((string) $translated_html, 0, 300), JSON_UNESCAPED_UNICODE));
+                . ' response_hash=' . substr(hash('sha256', (string) $translated_html), 0, 16));
             return new WP_Error('deepl_html_empty',
                 'DeepL 返回 HTTP 成功，但译文 text 为空或只有空 HTML 标签。原始请求和响应追踪 ID：'
                 . (($response['trace_id'] ?? '') ?: '未启用原始报文记录')
@@ -7833,8 +7963,8 @@ RULES:
         if (is_wp_error($final_html_check)) return $final_html_check;
 
         $diag = 'DeepL [' . $index . '/' . $total . '] HTML chars=' . $plain_length
-            . ' | in="' . mb_substr(wp_strip_all_tags((string) $text), 0, 80) . '"'
-            . ' | out="' . mb_substr(wp_strip_all_tags((string) $translated_html), 0, 80) . '"';
+            . ' | in=' . self::debug_value_summary(wp_strip_all_tags((string) $text))
+            . ' | out=' . self::debug_value_summary(wp_strip_all_tags((string) $translated_html));
         error_log('LISUN Manual: ' . $diag);
         self::debug_log($diag);
 
@@ -7957,11 +8087,11 @@ RULES:
 
         $translations = $all_translations;
 
-        // 诊断日志：记录 DeepL 收到/返回的样本，用于定位残留中文根因。
+        // 诊断日志：记录 DeepL 收到/返回的样本长度与摘要，不落原文或译文。
         // 若日志里根本看不到这一行，说明实际没走 DeepL（provider 配置不是 deepl）。
         $diag = 'DeepL [' . $index . '/' . $total . '] ' . count($text_array) . ' texts'
-            . ' | in="' . mb_substr((string) ($text_array[0] ?? ''), 0, 80) . '"'
-            . ' | out="' . mb_substr((string) ($translations[0]['text'] ?? ''), 0, 80) . '"';
+            . ' | in=' . self::debug_value_summary($text_array[0] ?? '')
+            . ' | out=' . self::debug_value_summary($translations[0]['text'] ?? '');
         error_log('LISUN Manual: ' . $diag);
         self::debug_log($diag);
 
@@ -7998,7 +8128,8 @@ RULES:
 
             $fb_text = $fb_resp['data']['translations'][0]['text'] ?? '';
             if ($fb_text !== '' && !preg_match('/[\x{FFFD}\x{202F}]/u', $fb_text)) {
-                self::debug_log('fallback retranslated dirty: "' . mb_substr($orig_decoded, 0, 40) . '" -> "' . mb_substr($fb_text, 0, 40) . '"');
+                self::debug_log('fallback retranslated dirty input=' . self::debug_value_summary($orig_decoded)
+                    . ' output=' . self::debug_value_summary($fb_text));
                 $translations[$i] = ['text' => $fb_text];
             }
         }
@@ -8189,10 +8320,19 @@ RULES:
             }
         }
         if (!empty($generated) || !empty($skipped)) {
+            $generated_ids = array_map(function ($item) {
+                return (string) ($item['term_id'] ?? '');
+            }, $generated);
+            $skipped_summary = array_map(function ($item) {
+                return [
+                    'matched' => self::debug_value_summary((string) ($item['zh'] ?? '')),
+                    'reason' => (string) ($item['reason'] ?? ''),
+                ];
+            }, $skipped);
             self::debug_log('glossary anchors post=' . (self::$progress_post_id ?: 0)
                 . ' generated count=' . count($generated)
-                . ' details=' . wp_json_encode($generated, JSON_UNESCAPED_UNICODE)
-                . ' skipped=' . wp_json_encode($skipped, JSON_UNESCAPED_UNICODE));
+                . ' term_ids=' . wp_json_encode($generated_ids, JSON_UNESCAPED_UNICODE)
+                . ' skipped=' . wp_json_encode($skipped_summary, JSON_UNESCAPED_UNICODE));
         }
         return $out;
     }
@@ -8515,9 +8655,12 @@ RULES:
         }
 
         if (!empty($generated)) {
+            $generated_ids = array_map(function ($item) {
+                return (string) ($item['term_id'] ?? '');
+            }, $generated);
             self::debug_log('glossary output anchors post=' . (self::$progress_post_id ?: 0)
                 . ' generated count=' . count($generated)
-                . ' details=' . wp_json_encode($generated, JSON_UNESCAPED_UNICODE));
+                . ' term_ids=' . wp_json_encode($generated_ids, JSON_UNESCAPED_UNICODE));
         }
         $expected_counts = array_count_values($expected_ids);
         $matched_counts = array_count_values($matched_ids);
@@ -8650,10 +8793,16 @@ RULES:
                     ];
                 }
             }
-            self::debug_log('glossary anchor validation failed: expected=' . wp_json_encode($source_ids)
+            $missing_log = array_map(function ($item) {
+                return ['term_id' => (string) ($item['term_id'] ?? ''), 'count' => (int) ($item['count'] ?? 0)];
+            }, $missing);
+            $extra_log = array_map(function ($item) {
+                return ['term_id' => (string) ($item['term_id'] ?? ''), 'count' => (int) ($item['count'] ?? 0)];
+            }, $extra);
+            self::debug_log('glossary anchor validation failed expected=' . wp_json_encode($source_ids)
                 . ' output=' . wp_json_encode($output_ids)
-                . ' missing=' . wp_json_encode($missing, JSON_UNESCAPED_UNICODE)
-                . ' extra=' . wp_json_encode($extra, JSON_UNESCAPED_UNICODE));
+                . ' missing=' . wp_json_encode($missing_log, JSON_UNESCAPED_UNICODE)
+                . ' extra=' . wp_json_encode($extra_log, JSON_UNESCAPED_UNICODE));
             $detail = [];
             if (!empty($missing)) {
                 $detail[] = '缺少：' . implode('、', array_map(function ($item) {
@@ -8817,7 +8966,9 @@ RULES:
                 $gzh = trim((string) ($item['zh'] ?? ''));
                 $gen = trim((string) ($item['en'] ?? ''));
                 if ($gen !== '' && preg_match('/[\x{FFFD}\x{202F}]/u', $gen)) {
-                    self::debug_log('CORRUPTED GLOSSARY: zh="' . $gzh . '" en="' . $gen . '"');
+                    self::debug_log('CORRUPTED GLOSSARY term_id=' . (string) ($item['term_id'] ?? '')
+                        . ' zh=' . self::debug_value_summary($gzh)
+                        . ' en=' . self::debug_value_summary($gen));
                 }
             }
         }
@@ -8919,7 +9070,8 @@ RULES:
                 $byte = $dm[0][1];
                 $char = mb_strlen(substr($translated_text, 0, $byte));
                 $ctx  = mb_substr($translated_text, max(0, $char - 50), 100);
-                self::debug_log('INPUT dirty context: ...' . str_replace("\n", ' ', $ctx) . '...');
+                self::debug_log('INPUT dirty context: char_offset=' . $char
+                    . ' context=' . self::debug_value_summary($ctx));
             }
         }
 
@@ -8983,7 +9135,8 @@ RULES:
 
         // 诊断：输入本来干净、输出却变脏 → 是还原环节（正则/术语值）引入的
         if (!$dirty_before && preg_match('/[\x{FFFD}\x{202F}]/u', $translated_text)) {
-            self::debug_log('restore_glossary_terms OUTPUT dirty (introduced here): ' . mb_substr($translated_text, 0, 120));
+            self::debug_log('restore_glossary_terms OUTPUT dirty (introduced here): '
+                . self::debug_value_summary($translated_text));
         }
 
         return $translated_text;
@@ -9802,7 +9955,7 @@ RULES:
         $chinese_title = $source_title;
 
         self::debug_log('title translation START provider=' . $provider
-            . ' source="' . mb_substr($source_title, 0, 200) . '"');
+            . ' source=' . self::debug_value_summary($source_title));
 
         // DeepL 标题翻译
         if ($provider === 'deepl' && !empty(get_option('lisun_deepseek_key', ''))) {
@@ -9813,11 +9966,14 @@ RULES:
                 self::$last_anchored_title = $title_text;
                 // 标题只取第一句（去掉多余标点）
                 $title = preg_replace('/[\.。！!].*$/s', '', trim($title_text));
-                self::debug_log('title translation OK provider=deepl output="' . mb_substr($title, 0, 200) . '" anchors=0');
+                self::debug_log('title translation OK provider=deepl output=' . self::debug_value_summary($title)
+                    . ' anchors=0');
                 return $title ?: $chinese_title;
             }
-            self::debug_log('title translation FAILED provider=deepl error="'
-                . (is_wp_error($result) ? $result->get_error_message() : 'empty response') . '"');
+            self::debug_log('title translation FAILED provider=deepl error='
+                . (is_wp_error($result)
+                    ? $result->get_error_code() . ':' . self::debug_value_summary($result->get_error_message())
+                    : 'empty_response'));
             return $chinese_title;
         }
 
@@ -9848,7 +10004,7 @@ Translate the given Chinese title to English.
 
         if (is_wp_error($response)) {
             self::debug_log('title translation FAILED provider=' . $provider
-                . ' error="' . $response->get_error_message() . '"');
+                . ' error=' . self::debug_value_summary($response->get_error_message()));
             return $chinese_title;
         }
 
@@ -9858,7 +10014,7 @@ Translate the given Chinese title to English.
         if ($http_code < 200 || $http_code >= 300 || !is_array($data)) {
             $error_msg = $data['error']['message'] ?? ('HTTP ' . $http_code);
             self::debug_log('title translation FAILED provider=' . $provider
-                . ' http=' . $http_code . ' error="' . mb_substr($error_msg, 0, 300) . '"');
+                . ' http=' . $http_code . ' error=' . self::debug_value_summary($error_msg));
             return $chinese_title;
         }
 
@@ -9870,7 +10026,7 @@ Translate the given Chinese title to English.
         }
 
         self::debug_log('title translation OK provider=' . $provider
-            . ' http=' . $http_code . ' output="' . mb_substr($translated, 0, 200) . '"');
+            . ' http=' . $http_code . ' output=' . self::debug_value_summary($translated));
         return $translated;
     }
 
@@ -10011,8 +10167,8 @@ Translate the given Chinese title to English.
                 . ' title_chars=' . mb_strlen((string) $en_title)
                 . ' content_bytes=' . strlen((string) $english_gutenberg)
                 . ' utf8=' . (preg_match('//u', (string) $english_gutenberg) === 1 ? 'yes' : 'no')
-                . ' wp_error="' . $result->get_error_message() . '"'
-                . ' db_error="' . $db_error . '"');
+                . ' wp_error=' . self::debug_value_summary($result->get_error_message())
+                . ' db_error=' . self::debug_value_summary($db_error));
             if ($db_error !== '') {
                 return new WP_Error('local_post_db_update_failed', '本地英文文章写入数据库失败：' . $db_error);
             }
@@ -10311,7 +10467,8 @@ EOT;
         $seo  = json_decode($raw, true);
 
         if (!$seo) {
-            error_log('LISUN Manual SEO translate: JSON parse failed. Raw response: ' . substr($raw, 0, 300));
+            error_log('LISUN Manual SEO translate: JSON parse failed. Response '
+                . self::debug_value_summary($raw));
             // 重试一次：可能是 LLM 临时波动，再发一次请求
             error_log('LISUN Manual SEO translate: retrying API call...');
             $response = wp_remote_post($config['api_url'], self::api_request_args($config, $api_body));
@@ -10327,7 +10484,8 @@ EOT;
             }
             $seo  = json_decode($raw, true);
             if (!$seo) {
-                error_log('LISUN Manual SEO translate: JSON parse failed on retry. Raw: ' . substr($raw, 0, 300));
+                error_log('LISUN Manual SEO translate: JSON parse failed on retry. Response '
+                    . self::debug_value_summary($raw));
                 return [];
             }
         }
@@ -10566,7 +10724,8 @@ EOT;
                 $before = mb_substr($text, 0, $last_comment_open);
                 $text = rtrim($before);
                 if (!empty($after)) {
-                    error_log('LISUN Manual: stripped orphaned comment fragment at end: ' . trim($after));
+                    error_log('LISUN Manual: stripped orphaned comment fragment at end: '
+                        . self::debug_value_summary($after));
                 }
             }
         }

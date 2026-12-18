@@ -594,6 +594,12 @@ t_eq(count(glob($GLOBALS['t_root_proxy'] . '/*.tmp-*')), 0, 'Proxy: no temp file
 $GLOBALS['http_fail'] = false;
 $res = Lisun_Manual_Proxy_Subscription::apply_to_mihomo('https://new.example/sub');
 t_ok(!empty($res['ok']), 'Proxy: successful apply reported ok');
+$proxy_tls = new ReflectionMethod('Lisun_Manual_Proxy_Subscription', 'controller_should_verify_ssl');
+if (PHP_VERSION_ID < 80100) $proxy_tls->setAccessible(true);
+t_ok($proxy_tls->invoke(null, 'https://controller.example:9090') === true,
+    'Proxy: remote controller HTTPS keeps certificate verification');
+t_ok($proxy_tls->invoke(null, 'http://127.0.0.1:9090') === false,
+    'Proxy: loopback controller may use its local self-signed certificate');
 $after = file_get_contents($cfg);
 t_ok(strpos($after, 'url: "https://new.example/sub"') !== false, 'Proxy: provider url updated in config');
 t_ok(strpos($after, 'interval: 3600') !== false && strpos($after, 'type: http') !== false, 'Proxy: rest of YAML preserved');

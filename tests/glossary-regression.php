@@ -26,6 +26,21 @@ class GlossaryTestExit extends Exception {
     }
 }
 
+class WP_Error {
+    private $code;
+    private $message;
+    private $data;
+    public function __construct($code = '', $message = '', $data = '') {
+        $this->code = $code;
+        $this->message = $message;
+        $this->data = $data;
+    }
+    public function get_error_code() { return $this->code; }
+    public function get_error_message() { return $this->message; }
+    public function get_error_data() { return $this->data; }
+}
+function is_wp_error($thing) { return $thing instanceof WP_Error; }
+
 function absint($value) { return abs((int) $value); }
 function __($text, $domain = null) { return (string) $text; }
 function wp_unslash($value) {
@@ -71,6 +86,10 @@ function wp_verify_nonce($nonce, $action) {
     return $nonce === 'good' && $action === 'lisun_manual_nonce';
 }
 function wp_create_nonce($action) { return 'good'; }
+function check_ajax_referer($action, $query_arg = false, $stop = true) {
+    if ($action !== 'lisun_manual_nonce' || !$query_arg) return false;
+    return (($_POST[$query_arg] ?? '') === 'good') ? 1 : false;
+}
 function current_user_can($capability) {
     $args = func_get_args();
     if ($capability === 'manage_options') return $GLOBALS['t_admin'];
@@ -97,6 +116,7 @@ function get_the_title($post_id) {
     }
     return 'Title ' . (int) $post_id;
 }
+function get_current_user_id() { return 1; }
 function get_post_meta($post_id, $key, $single = false) {
     $all = $GLOBALS['t_post_meta'][$post_id][$key] ?? null;
     if ($all === null) return $single ? '' : [];
@@ -386,6 +406,9 @@ class GlossaryTestDb {
     public $queries = [];
     public $dbh = false;
     public $locks = [];
+    public $deny_lock = false;
+    public $insert_calls = 0;
+    public $last_error = '';
     public function prepare($sql, ...$args) {
         if (count($args) === 1 && is_array($args[0])) $args = $args[0];
         $i = 0;
@@ -439,6 +462,12 @@ class GlossaryTestDb {
         unset($row);
         return $changed;
     }
+    public function insert($table, $data, $format = null) {
+        $this->queries[] = 'INSERT ' . $table;
+        $this->insert_calls++;
+        $this->rows[] = $data;
+        return 1;
+    }
     public function query($sql) {
         $this->queries[] = $sql;
         return 0;
@@ -447,7 +476,7 @@ class GlossaryTestDb {
         $this->queries[] = $sql;
         if (strpos($sql, 'GET_LOCK(') !== false) {
             $this->locks[] = ['GET_LOCK', $sql];
-            return '1';
+            return $this->deny_lock ? '0' : '1';
         }
         if (strpos($sql, 'RELEASE_LOCK(') !== false) {
             $this->locks[] = ['RELEASE_LOCK', $sql];
@@ -645,6 +674,213 @@ $storedPostIds = array_map(function ($app) { return (int) ($app['post_id'] ?? 0)
     (array) ($storedDetails['applications'] ?? []));
 sort($storedPostIds);
 check($storedPostIds === [101, 102, 103], 'sequential record_job_result appends without replacing earlier rows');
+
+/* -------------------------------------------------------------------------
+ * 7. V2 full-translation records + undo share the same re-entrant batch lock.
+ * ---------------------------------------------------------------------- */
+if (!class_exists('Lisun_Manual_Translate')) {
+    class Lisun_Manual_Translate {
+        public static $undo_calls = 0;
+        public static $undo_result = null;
+        public static $diagnostics = [];
+        public static function undo_glossary_apply($post_id, $applied_revision_id) {
+            self::$undo_calls++;
+            return self::$undo_result;
+        }
+        public static function is_en_locked($post_id) { return false; }
+        public static function diagnostic_log($message) { self::$diagnostics[] = $message; }
+    }
+}
+if (!class_exists('Lisun_Manual_V2_Repository')) {
+    class Lisun_Manual_V2_Repository {
+        public static function get_active_snapshot($post_id) {
+            return ['revision' => ['id' => 88]];
+        }
+        public static function previous_revision_id($post_id, $revision_id) {
+            return (int) $revision_id > 1 ? 77 : 0;
+        }
+    }
+}
+
+$fullTerm = make_term('term_' . substr(md5('full-lock-term'), 0, 24), '全量电压', 'full voltage');
+$GLOBALS['t_options'] = [
+    'lisun_glossary' => [$fullTerm],
+    'lisun_glossary_revision' => 9,
+    'lisun_glossary_term_revisions' => [$fullTerm['term_id'] => 1],
+];
+$GLOBALS['t_post_meta'] = [];
+$GLOBALS['t_title_hook'] = null;
+$GLOBALS['wpdb'] = $fullDb = new GlossaryTestDb();
+$fullDb->dbh = true;
+reset_apply_caches();
+$fullMethod = new ReflectionMethod('Lisun_Manual_Glossary_Apply', 'record_full_translation_term');
+if (PHP_VERSION_ID < 80100) $fullMethod->setAccessible(true);
+$fullAudit = [
+    'hit_count' => 1,
+    'visible_applied_count' => 1,
+    'visible_missing_count' => 0,
+    'stable_anchor_count' => 1,
+    'unapplied_count' => 0,
+];
+$fullRecord = $fullMethod->invoke(null, 901, 77, $fullTerm, $fullAudit);
+check(is_array($fullRecord) && ($fullRecord['status'] ?? '') === 'done' && empty($fullRecord['warning']),
+    'full-translation record helper returns the done status');
+check(count($fullDb->rows) === 1, 'full-translation record helper inserted exactly one batch row');
+$fullDetails = json_decode((string) ($fullDb->rows[0]['details_json'] ?? ''), true);
+check(($fullDetails['source'] ?? '') === 'full_translate'
+    && count((array) ($fullDetails['applications'] ?? [])) === 1
+    && ($fullDetails['applications'][0]['post_id'] ?? 0) === 901,
+    'full-translation final details update is committed inside the same lock');
+$fullLockEvents = array_count_values(array_map(function ($l) { return $l[0]; }, $fullDb->locks));
+check(($fullLockEvents['GET_LOCK'] ?? 0) === 1 && ($fullLockEvents['RELEASE_LOCK'] ?? 0) === 1,
+    'full-translation outer lock re-enters record_job_result with one GET/release pair');
+$expectedFullLock = 'lisun_gloss_job_' . substr(md5((string) $fullDb->rows[0]['batch_id']), 0, 40);
+check(isset($fullDb->locks[0][1]) && strpos($fullDb->locks[0][1], $expectedFullLock) !== false,
+    'full-translation path uses the record_job_result batch lock name');
+check($lockProp->getValue() === [], 'full-translation lock depth is zero after return');
+
+// A retry after the batch exists must wait for the lock and then skip the write.
+$beforeRetryLocks = count($fullDb->locks);
+$fullRetry = $fullMethod->invoke(null, 901, 77, $fullTerm, $fullAudit);
+$retryLocks = array_slice($fullDb->locks, $beforeRetryLocks);
+$fullRetryEvents = array_count_values(array_map(function ($l) { return $l[0]; }, $retryLocks));
+check($fullRetry === null && count($fullDb->rows) === 1
+    && ($fullRetryEvents['GET_LOCK'] ?? 0) === 1 && ($fullRetryEvents['RELEASE_LOCK'] ?? 0) === 1,
+    'existing full-translation batch is detected only after acquiring and releasing the shared lock');
+
+// Simulate a concurrent writer owning the lock: no INSERT or UPDATE may happen.
+$fullBusyDb = new GlossaryTestDb();
+$fullBusyDb->dbh = true;
+$fullBusyDb->deny_lock = true;
+$GLOBALS['wpdb'] = $fullBusyDb;
+reset_apply_caches();
+$fullBusyRecord = $fullMethod->invoke(null, 902, 77, $fullTerm, $fullAudit);
+$busyLockEvents = array_count_values(array_map(function ($l) { return $l[0]; }, $fullBusyDb->locks));
+check($fullBusyRecord === null && $fullBusyDb->insert_calls === 0 && empty($fullBusyDb->rows)
+    && ($busyLockEvents['GET_LOCK'] ?? 0) === 1 && ($busyLockEvents['RELEASE_LOCK'] ?? 0) === 0
+    && $lockProp->getValue() === [],
+    'full-translation record does not write while another writer holds the batch lock');
+$fullBusyDb->deny_lock = false;
+$fullAfterBusy = $fullMethod->invoke(null, 902, 77, $fullTerm, $fullAudit);
+check(is_array($fullAfterBusy) && count($fullBusyDb->rows) === 1,
+    'full-translation record succeeds once the lock is released');
+
+// An exception inside the locked cycle must still release the lock.
+$fullThrowDb = new GlossaryTestDb();
+$fullThrowDb->dbh = true;
+$GLOBALS['wpdb'] = $fullThrowDb;
+reset_apply_caches();
+$GLOBALS['t_title_hook'] = function ($post_id) { throw new RuntimeException('simulated locked-cycle exception'); };
+$fullThrew = false;
+try {
+    $fullMethod->invoke(null, 903, 77, $fullTerm, $fullAudit);
+} catch (RuntimeException $e) {
+    $fullThrew = true;
+}
+$GLOBALS['t_title_hook'] = null;
+$throwEvents = array_count_values(array_map(function ($l) { return $l[0]; }, $fullThrowDb->locks));
+check($fullThrew && ($throwEvents['GET_LOCK'] ?? 0) === 1 && ($throwEvents['RELEASE_LOCK'] ?? 0) === 1
+    && empty($fullThrowDb->rows) && $lockProp->getValue() === [],
+    'full-translation exception still releases the batch lock and clears request depth');
+$fullAfterThrow = $fullMethod->invoke(null, 903, 77, $fullTerm, $fullAudit);
+check(is_array($fullAfterThrow) && count($fullThrowDb->rows) === 1,
+    'full-translation lock is reusable after an exception');
+
+// undo: lock the requested/source batch around the details_json read-modify-write.
+$undoTerm = make_term('term_' . substr(md5('undo-lock-term'), 0, 24), '撤销电压', 'undo voltage');
+$GLOBALS['t_options'] = [
+    'lisun_glossary' => [$undoTerm],
+    'lisun_glossary_revision' => 9,
+    'lisun_glossary_term_revisions' => [$undoTerm['term_id'] => 1],
+];
+$GLOBALS['t_post_meta'] = [];
+$undoDb = new GlossaryTestDb();
+$undoDb->dbh = true;
+add_test_batch($undoDb, $undoTerm, 'undo-b', [
+    ['post_id' => 211, 'term_id' => $undoTerm['term_id'], 'status' => 'done', 'pushed' => true, 'applied_revision_id' => 88],
+    ['post_id' => 212, 'term_id' => $undoTerm['term_id'], 'status' => 'done', 'pushed' => true, 'applied_revision_id' => 88],
+], 1700000300, 'done');
+$GLOBALS['wpdb'] = $undoDb;
+$GLOBALS['t_admin'] = true;
+$GLOBALS['t_title_hook'] = null;
+Lisun_Manual_Translate::$undo_calls = 0;
+Lisun_Manual_Translate::$undo_result = [
+    'restored' => true,
+    'previous_revision_id' => 77,
+    'applied_revision_id' => 88,
+    'pushed' => true,
+];
+$_POST = [
+    '_nonce' => 'good',
+    'batch_id' => 'undo-b',
+    'post_id' => '211',
+    'applied_revision_id' => '88',
+];
+reset_apply_caches();
+$undoExit = null;
+try {
+    Lisun_Manual_Glossary_Apply::ajax_undo();
+} catch (GlossaryTestExit $e) {
+    $undoExit = $e;
+}
+$undoDetails = json_decode((string) ($undoDb->rows[0]['details_json'] ?? ''), true);
+$undoByPost = [];
+foreach ((array) ($undoDetails['applications'] ?? []) as $application) {
+    $undoByPost[(int) ($application['post_id'] ?? 0)] = $application;
+}
+check($undoExit !== null && $undoExit->success, 'ajax_undo succeeds in the lock test harness');
+check(!empty($undoDetails['undone_posts']['211']['undone'])
+    && !empty($undoByPost[211]['undone']) && empty($undoByPost[212]['undone']),
+    'ajax_undo marks only the requested application as undone');
+$undoLockEvents = array_count_values(array_map(function ($l) { return $l[0]; }, $undoDb->locks));
+$expectedUndoLock = 'lisun_gloss_job_' . substr(md5('undo-b'), 0, 40);
+check(($undoLockEvents['GET_LOCK'] ?? 0) === 1 && ($undoLockEvents['RELEASE_LOCK'] ?? 0) === 1,
+    'ajax_undo batch details cycle takes exactly one GET_LOCK and one RELEASE_LOCK');
+check(isset($undoDb->locks[0][1]) && strpos($undoDb->locks[0][1], $expectedUndoLock) !== false,
+    'ajax_undo uses the same batch lock name as record_job_result');
+check($lockProp->getValue() === [], 'ajax_undo lock depth is cleared after success');
+
+// A pending worker's lock blocks the undo JSON write; once release happens, retry succeeds.
+$undoBusyDb = new GlossaryTestDb();
+$undoBusyDb->dbh = true;
+add_test_batch($undoBusyDb, $undoTerm, 'undo-b', [
+    ['post_id' => 211, 'term_id' => $undoTerm['term_id'], 'status' => 'done', 'pushed' => true, 'applied_revision_id' => 88],
+], 1700000300, 'done');
+$undoBusyDb->deny_lock = true;
+$GLOBALS['wpdb'] = $undoBusyDb;
+$GLOBALS['t_post_meta'] = [];
+reset_apply_caches();
+Lisun_Manual_Translate::$undo_calls = 0;
+$busyUndoExit = null;
+try {
+    Lisun_Manual_Glossary_Apply::ajax_undo();
+} catch (GlossaryTestExit $e) {
+    $busyUndoExit = $e;
+}
+$undoBusyDetails = json_decode((string) ($undoBusyDb->rows[0]['details_json'] ?? ''), true);
+$undoBusyEvents = array_count_values(array_map(function ($l) { return $l[0]; }, $undoBusyDb->locks));
+check($busyUndoExit !== null && !$busyUndoExit->success
+    && ($undoBusyEvents['GET_LOCK'] ?? 0) === 1 && ($undoBusyEvents['RELEASE_LOCK'] ?? 0) === 0,
+    'ajax_undo reports a busy lock instead of claiming success');
+check(empty($undoBusyDetails['undone_posts']) && $lockProp->getValue() === [],
+    'ajax_undo does not overwrite details_json when GET_LOCK fails');
+
+$undoBusyDb->deny_lock = false;
+$GLOBALS['t_post_meta'] = [];
+reset_apply_caches();
+$undoRetryExit = null;
+try {
+    Lisun_Manual_Glossary_Apply::ajax_undo();
+} catch (GlossaryTestExit $e) {
+    $undoRetryExit = $e;
+}
+$undoRetryDetails = json_decode((string) ($undoBusyDb->rows[0]['details_json'] ?? ''), true);
+check($undoRetryExit !== null && $undoRetryExit->success
+    && !empty($undoRetryDetails['undone_posts']['211']['undone']),
+    'ajax_undo writes its marker once the batch lock becomes available');
+check($lockProp->getValue() === [] && Lisun_Manual_Translate::$undo_calls === 2,
+    'ajax_undo retries the same callback and leaves no lock depth behind');
+$_POST = [];
 
 echo "\n" . $GLOBALS['t_pass'] . ' passed, ' . $GLOBALS['t_fail'] . " failed\n";
 exit($GLOBALS['t_fail'] ? 1 : 0);

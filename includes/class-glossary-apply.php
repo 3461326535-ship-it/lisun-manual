@@ -437,40 +437,53 @@ class Lisun_Manual_Glossary_Apply {
         $persisted_batch_ids = [];
         $persistence_errors = [];
         foreach ($source_batch_ids as $source_batch_id) {
-            $source_batch = self::get_batch($source_batch_id);
-            if (!$source_batch) continue;
-            $details = json_decode((string) ($source_batch['details_json'] ?? ''), true);
-            $details = is_array($details) ? $details : [];
-            $applications = is_array($details['applications'] ?? null) ? $details['applications'] : [];
-            foreach ($applications as $i => $app) {
-                if ((int) ($app['post_id'] ?? 0) !== $post_id) continue;
-                $app_revision = (int) ($app['applied_revision_id'] ?? 0);
-                if ($app_revision > 0 && $app_revision !== $applied_revision_id) continue;
-                $applications[$i]['undone'] = true;
-                $applications[$i]['undone_at'] = $undone_at;
-                $applications[$i]['restored_revision_id'] = $restored_revision_id;
-                break;
-            }
-            $details['undone_posts'] = is_array($details['undone_posts'] ?? null)
-                ? $details['undone_posts'] : [];
-            $details['undone_posts'][(string) $post_id] = $undo_marker;
-            $details['applications'] = array_values($applications);
-            $updated = $wpdb->update(self::table_name(), [
-                'details_json' => wp_json_encode($details),
-                'updated_at' => current_time('mysql'),
-            ], ['batch_id' => $source_batch_id]);
-            if ($updated === false) {
-                $persistence_errors[] = '批次 ' . $source_batch_id . ' 写入失败：' . ($wpdb->last_error ?: '数据库未返回错误');
+            // Record a worker may still be finishing on this batch. Re-read
+            // and rewrite details_json under the same re-entrant batch lock
+            // used by record_job_result(), otherwise its application row and
+            // this undo marker can overwrite one another.
+            if (!self::acquire_batch_write_lock($source_batch_id)) {
+                self::log('ajax_undo: could not acquire batch lock ' . $source_batch_id);
+                $persistence_errors[] = '批次 ' . $source_batch_id . ' 正被其他任务更新，未写入撤销标记，请稍后重试';
                 continue;
             }
-            $verify_batch = self::get_batch($source_batch_id);
-            $verify_details = json_decode((string) ($verify_batch['details_json'] ?? ''), true);
-            if (!is_array($verify_details)
-                || empty($verify_details['undone_posts'][(string) $post_id]['undone'])) {
-                $persistence_errors[] = '批次 ' . $source_batch_id . ' 写入后未读到撤销标记';
-                continue;
+            try {
+                $source_batch = self::get_batch($source_batch_id);
+                if (!$source_batch) continue;
+                $details = json_decode((string) ($source_batch['details_json'] ?? ''), true);
+                $details = is_array($details) ? $details : [];
+                $applications = is_array($details['applications'] ?? null) ? $details['applications'] : [];
+                foreach ($applications as $i => $app) {
+                    if ((int) ($app['post_id'] ?? 0) !== $post_id) continue;
+                    $app_revision = (int) ($app['applied_revision_id'] ?? 0);
+                    if ($app_revision > 0 && $app_revision !== $applied_revision_id) continue;
+                    $applications[$i]['undone'] = true;
+                    $applications[$i]['undone_at'] = $undone_at;
+                    $applications[$i]['restored_revision_id'] = $restored_revision_id;
+                    break;
+                }
+                $details['undone_posts'] = is_array($details['undone_posts'] ?? null)
+                    ? $details['undone_posts'] : [];
+                $details['undone_posts'][(string) $post_id] = $undo_marker;
+                $details['applications'] = array_values($applications);
+                $updated = $wpdb->update(self::table_name(), [
+                    'details_json' => wp_json_encode($details),
+                    'updated_at' => current_time('mysql'),
+                ], ['batch_id' => $source_batch_id]);
+                if ($updated === false) {
+                    $persistence_errors[] = '批次 ' . $source_batch_id . ' 写入失败：' . ($wpdb->last_error ?: '数据库未返回错误');
+                    continue;
+                }
+                $verify_batch = self::get_batch($source_batch_id);
+                $verify_details = json_decode((string) ($verify_batch['details_json'] ?? ''), true);
+                if (!is_array($verify_details)
+                    || empty($verify_details['undone_posts'][(string) $post_id]['undone'])) {
+                    $persistence_errors[] = '批次 ' . $source_batch_id . ' 写入后未读到撤销标记';
+                    continue;
+                }
+                $persisted_batch_ids[] = $source_batch_id;
+            } finally {
+                self::release_batch_write_lock($source_batch_id);
             }
-            $persisted_batch_ids[] = $source_batch_id;
         }
 
         // Mirror into per-post history, even when the old row did not contain
@@ -1088,14 +1101,55 @@ class Lisun_Manual_Glossary_Apply {
             $expected = (int) ($audit['hit_count'] ?? 0);
             if ($expected <= 0) continue;
 
-            $visible = (int) ($audit['visible_applied_count'] ?? 0);
-            $missing = (int) ($audit['visible_missing_count'] ?? $audit['unapplied_count'] ?? 0);
-            $status = $visible > 0 ? 'done' : 'failed';
-            $warning = $visible > 0 && $missing > 0;
-            $batch_id = 'fulltr_' . substr(hash('sha256', $post_id . '|' . $revision_id . '|' . $term_id), 0, 40);
+            $record = self::record_full_translation_term($post_id, $revision_id, $term, $audit);
+            if (!is_array($record)) continue;
+            $recorded[] = [
+                'term_id' => $record['term_id'],
+                'status' => $record['status'],
+                'warning' => $record['warning'],
+            ];
+            if ($record['status'] === 'done') {
+                $successful_pairs[] = ['term_id' => $term_id, 'post_id' => $post_id];
+            }
+        }
+
+        if ($successful_pairs) Lisun_Manual_Glossary::add_articles_to_term_scopes($successful_pairs);
+        self::$latest_cache = [];
+        self::$list_state_cache = null;
+        return $recorded;
+    }
+
+    /**
+     * Persist one term application from a successful full translation.
+     *
+     * A publication retry can enter this path concurrently for the same
+     * revision. Hold the batch write lock around the existence check,
+     * record_job_result() (which re-enters this same lock) and the final
+     * details_json/status update; without one outer cycle a second caller
+     * could overwrite the just-written audit JSON.
+     *
+     * @return array|null Null when the task may not write the batch.
+     */
+    private static function record_full_translation_term($post_id, $revision_id, $term, $audit) {
+        $post_id = absint($post_id);
+        $revision_id = absint($revision_id);
+        $term_id = (string) ($term['term_id'] ?? '');
+        $expected = (int) ($audit['hit_count'] ?? 0);
+        if ($post_id <= 0 || $revision_id <= 0 || $term_id === '' || $expected <= 0) return null;
+
+        $visible = (int) ($audit['visible_applied_count'] ?? 0);
+        $missing = (int) ($audit['visible_missing_count'] ?? $audit['unapplied_count'] ?? 0);
+        $status = $visible > 0 ? 'done' : 'failed';
+        $warning = $visible > 0 && $missing > 0;
+        $batch_id = 'fulltr_' . substr(hash('sha256', $post_id . '|' . $revision_id . '|' . $term_id), 0, 40);
+        if (!self::acquire_batch_write_lock($batch_id)) {
+            self::log('record_full_translation_applications: could not acquire batch lock ' . $batch_id);
+            return null;
+        }
+        try {
             // Publication retries for the same committed revision must not
             // duplicate either the batch or the per-post history entry.
-            if (self::get_batch($batch_id)) continue;
+            if (self::get_batch($batch_id)) return null;
 
             $preview = [
                 'term' => self::storage_term_snapshot($term),
@@ -1116,7 +1170,7 @@ class Lisun_Manual_Glossary_Apply {
                 'processed_post_ids' => [$post_id],
                 'source' => 'full_translate',
             ]);
-            if (is_wp_error($inserted) && !self::get_batch($batch_id)) continue;
+            if (is_wp_error($inserted) && !self::get_batch($batch_id)) return null;
 
             $result = [
                 'pushed' => true,
@@ -1134,6 +1188,7 @@ class Lisun_Manual_Glossary_Apply {
             $error = $status === 'failed' ? '全量翻译后英文译文中未发现目标术语' : '';
             self::record_job_result($batch_id, $post_id, $term_id, 'full_translate', $status, $result, $error);
 
+            global $wpdb;
             $batch = self::get_batch($batch_id);
             $details = json_decode((string) ($batch['details_json'] ?? ''), true);
             $details = is_array($details) ? $details : [];
@@ -1144,14 +1199,10 @@ class Lisun_Manual_Glossary_Apply {
                 'updated_at' => current_time('mysql'),
             ], ['batch_id' => $batch_id]);
 
-            $recorded[] = ['term_id' => $term_id, 'status' => $status, 'warning' => $warning];
-            if ($status === 'done') $successful_pairs[] = ['term_id' => $term_id, 'post_id' => $post_id];
+            return ['term_id' => $term_id, 'status' => $status, 'warning' => $warning];
+        } finally {
+            self::release_batch_write_lock($batch_id);
         }
-
-        if ($successful_pairs) Lisun_Manual_Glossary::add_articles_to_term_scopes($successful_pairs);
-        self::$latest_cache = [];
-        self::$list_state_cache = null;
-        return $recorded;
     }
 
     /** Return recent global and single-article application records for a term. */

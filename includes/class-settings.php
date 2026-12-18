@@ -269,7 +269,7 @@ class Lisun_Manual_Settings {
         ]);
         self::add_field('lisun_deepl_trace_enabled', __('记录 DeepL 原始报文', 'lisun-manual'), 'checkbox', $group, $page, 'lisun_deepseek', [
             'default' => false,
-            'label' => __('排错时逐字节保存 DeepL 请求体和响应体到 uploads/lisun-deepl-trace；内容可能包含完整文章，验证后请关闭。', 'lisun-manual'),
+            'label' => __('排错时逐字节保存 DeepL 请求体和响应体到 Web 根目录外的私有日志目录（lisun-deepl-trace）；内容可能包含完整文章，验证后请关闭。', 'lisun-manual'),
         ]);
 
         // ===== SEO 生成 API（与翻译 API 完全分开） =====

@@ -9,6 +9,8 @@ if (!defined('ABSPATH')) {
 
 $glossary = Lisun_Manual_Glossary::get_all();
 $trash_count = count(Lisun_Manual_Glossary::get_trash());
+$sheets_sync_script_ready = defined('LISUN_MANUAL_PATH')
+    && is_readable(LISUN_MANUAL_PATH . 'sync_glossary.py');
 
 // 防御：确保是数组
 if (!is_array($glossary)) {
@@ -89,9 +91,15 @@ $deepl_status = $deepl_status_labels[$deepl_state['status'] ?? 'pending'] ?? '�
             </button>
             <button type="button" class="button button-primary" id="lisun-sync-sheets"
                     style="background:#0f9d58;border-color:#0f9d58;color:#fff;"
-                    title="<?php esc_attr_e('从 Google Sheets 同步术语库', 'lisun-manual'); ?>">
+                    title="<?php esc_attr_e('从 Google Sheets 同步术语库', 'lisun-manual'); ?>"
+                    <?php disabled(!$sheets_sync_script_ready); ?>>
                 <?php _e('从 Google Sheets 同步', 'lisun-manual'); ?>
             </button>
+            <?php if (!$sheets_sync_script_ready): ?>
+                <span class="lisun-sheets-script-missing" style="align-self:center;color:#b32d2e;">
+                    <?php esc_html_e('sync_glossary.py 未部署，Google Sheets 同步不可用', 'lisun-manual'); ?>
+                </span>
+            <?php endif; ?>
             <button type="button" class="button" id="lisun-open-glossary-trash">
                 回收站<?php echo $trash_count ? ' (' . (int) $trash_count . ')' : ''; ?>
             </button>
