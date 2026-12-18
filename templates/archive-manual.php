@@ -54,7 +54,8 @@ $is_en = get_option('lisun_page_lang', 'zh') === 'en';
     <link rel="shortcut icon" href="<?php echo esc_url(get_template_directory_uri()); ?>/img/favicon.ico">
     <title><?php echo get_option('lisun_page_lang', 'zh') === 'en' ? 'Manuals' : '说明书'; ?> - <?php bloginfo('name'); ?></title>
     <meta name="description" content="<?php bloginfo('description'); ?>">
-    <link rel="stylesheet" href="<?php echo esc_url(get_template_directory_uri()); ?>/css/cases-s.css" type="text/css" media="all" />
+    <?php /* Language-aware: the theme maps cases-s.css to en-cases-s.css on English sites via lisun_theme_css_url(); hard-coding the path gave EN pages the ZH footer/SNS styles. */ ?>
+    <link rel="stylesheet" href="<?php echo esc_url( function_exists( 'lisun_theme_css_url' ) ? lisun_theme_css_url( 'cases-s.css', '20261217-manual-lang1' ) : get_template_directory_uri() . '/css/cases-s.css' ); ?>" type="text/css" media="all" />
     <script type="text/javascript" src="<?php echo esc_url(get_template_directory_uri()); ?>/js/jquery-1.9.1.min.js"></script>
     <?php wp_head(); ?>
 
