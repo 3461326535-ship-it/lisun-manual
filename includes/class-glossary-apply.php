@@ -1985,7 +1985,8 @@ class Lisun_Manual_Glossary_Apply {
         // list cannot resurrect the batch total (for example, 4 after one
         // of 4 articles was undone).
         if ($row) {
-            $current_applied_count = self::list_current_applied_count($rows);
+            $current_term = Lisun_Manual_Glossary::get_by_id()[(string) $term_id] ?? null;
+            $current_applied_count = self::list_current_applied_count($rows, self::normalize_term_snapshot($current_term));
             $row['current_applied_count'] = $current_applied_count;
             if ($current_applied_count === 0
                 && in_array((string) ($row['status'] ?? ''), ['done', 'finished_with_errors'], true)) {
@@ -2075,7 +2076,7 @@ class Lisun_Manual_Glossary_Apply {
     }
 
     /** Count the newest effective state per article without hydrating queue rows or V2 revisions. */
-    private static function list_current_applied_count($rows) {
+    private static function list_current_applied_count($rows, $current_snapshot) {
         $global_undo = [];
         foreach ((array) $rows as $row) {
             $details = json_decode((string) ($row['details_json'] ?? ''), true);
@@ -2116,7 +2117,14 @@ class Lisun_Manual_Glossary_Apply {
                 if (!$undone && !$local_only && !$committed
                     && !(($hard || !empty($app['incomplete'])) && (!empty($app['local_updated']) || !empty($app['pushed'])))) continue;
                 $seen[$post_id] = true;
-                if (!$undone && !$local_only && $committed) $count++;
+                // A newer write of different text supersedes an older matching write.
+                // Compare only after marking the article seen, just like classify_candidates().
+                if ($undone || $local_only || !$committed) continue;
+                $snapshot = self::normalize_term_snapshot(
+                    is_array($app['term_snapshot'] ?? null) ? $app['term_snapshot'] : ($details['term'] ?? null),
+                    false
+                );
+                if (self::same_term_snapshot($current_snapshot, $snapshot)) $count++;
             }
         }
 

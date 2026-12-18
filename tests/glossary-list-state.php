@@ -54,13 +54,17 @@ batch('retry', 'retry', [['post_id' => 1, 'status' => 'failed', 'pushed' => fals
 batch('retry', '0', [$one]);
 batch('audit', '0', [['post_id' => 1, 'status' => 'failed', 'pushed' => true, 'post_apply_audit' => ['visible_applied_count' => 1]],
     ['post_id' => 2, 'status' => 'done', 'pushed' => true, 'post_apply_audit' => ['term_count_failure' => true]]]);
+$oldText = ['term_id' => 'changed', 'zh' => '术语changed', 'en' => 'previous'];
+batch('changed', 'changed', [$one, ['post_id' => 3, 'term_snapshot' => $oldText]]);
+batch('changed', 'changed', [['post_id' => 2], ['post_id' => 4]], ['term' => $oldText]);
+batch('changed', 'changed', [['post_id' => 4]]); // older matching state must not resurface
 batch('window', 'window', [$one]);
 for ($i = 0; $i < 1000; ++$i) batch('other', 'other', [$one]);
 batch('window', 'window', [['post_id' => 2]]);
 batch('old', 'old', [$one]);
 $fail = 0;
 foreach (['mixed' => 3, 'local' => 0, 'selected' => 1, 'legacy' => 2, 'undo' => 0, 'retry' => 1, 'audit' => 1,
-    'window' => 2, 'old' => 1, 'pending' => 1, 'separate' => 1, 'reapply' => 1] as $term => $expected) {
+    'window' => 2, 'old' => 1, 'pending' => 1, 'separate' => 1, 'reapply' => 1, 'changed' => 1] as $term => $expected) {
     $row = Lisun_Manual_Glossary_Apply::latest_for_term($term);
     if (($row['current_applied_count'] ?? null) !== $expected || ($row['current_status'] ?? '') !== ($expected ? 'done' : 'stale')
         || ($term === 'mixed' && $row['batch_id'] !== 'b0')) {
