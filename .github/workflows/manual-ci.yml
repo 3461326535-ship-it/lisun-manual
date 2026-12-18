@@ -59,3 +59,157 @@ jobs:
           done
           echo "PHP ${{ matrix.php }} — ${#tests[@]} scripts, $failed failed" >> "$GITHUB_STEP_SUMMARY"
           exit "$((failed > 0))"
+
+
+  javascript:
+    name: JavaScript syntax
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check tracked admin scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -d '' -t scripts < <(git ls-files -z -- 'assets/js/*.js')
+          if (( ${#scripts[@]} == 0 )); then
+            echo "::error::No JavaScript files found under assets/js"
+            exit 1
+          fi
+          for script in "${scripts[@]}"; do
+            node --check "$script"
+          done
+
+  wordpress-smoke:
+    name: WordPress activation and manual access
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      WP_URL: http://127.0.0.1:8080
+    services:
+      db:
+        image: mariadb:10.11
+        env:
+          MARIADB_ROOT_PASSWORD: ci-root-only
+          MARIADB_DATABASE: lisun_ci
+          MARIADB_USER: lisun_ci
+          MARIADB_PASSWORD: ci-db-only
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: curl, dom, fileinfo, gd, intl, mbstring, mysqli, openssl, simplexml, xml, zip
+          coverage: none
+          tools: wp-cli:2.12.0
+      - name: Install isolated WordPress and activate plugin
+        shell: bash
+        run: |
+          set -euo pipefail
+          site="$RUNNER_TEMP/lisun-wordpress"
+          mkdir -p "$site"
+          wp=(wp --path="$site")
+          "${wp[@]}" core download --version=6.9.1
+          "${wp[@]}" config create --dbname=lisun_ci --dbuser=lisun_ci --dbpass=ci-db-only --dbhost=127.0.0.1:3306
+          "${wp[@]}" core install --url="$WP_URL" --title='LISUN CI' --admin_user=local-ci-admin \
+            --admin_password=ci-wp-test-only --admin_email=ci@example.test --skip-email
+          ln -s "$GITHUB_WORKSPACE" "$site/wp-content/plugins/lisun-manual"
+          "${wp[@]}" plugin activate lisun-manual
+          "${wp[@]}" plugin is-active lisun-manual
+          cat > "$RUNNER_TEMP/lisun-fixtures.php" <<'PHP'
+          <?php
+          $models = [];
+          $urls = [];
+          foreach (['allowed', 'denied'] as $label) {
+              $term = wp_insert_term('CI smoke model ' . $label, 'post_tag');
+              $id = wp_insert_post([
+                  'post_title' => 'CI manual ' . $label,
+                  'post_content' => '<p>LISUN-CI-MANUAL-' . strtoupper($label) . '</p>',
+                  'post_type' => 'manual',
+                  'post_status' => 'publish',
+              ], true);
+              if (is_wp_error($term) || is_wp_error($id) || !$id) {
+                  throw new RuntimeException('Failed to create manual fixture');
+              }
+              $models[$label] = (int) $term['term_id'];
+              $assignment = wp_set_post_terms($id, [$models[$label]], 'post_tag');
+              if (is_wp_error($assignment) || !$assignment) {
+                  throw new RuntimeException('Failed to assign fixture model');
+              }
+              $urls[] = get_permalink($id);
+          }
+          update_option('lisun_password_enabled', true);
+          update_option('lisun_customers', [
+              'ci-share-reader' => [
+                  'hash' => password_hash('ci-reader-test-only', PASSWORD_DEFAULT),
+                  'type' => 'pre_sale',
+                  'product_model_ids' => [$models['allowed']],
+                  'share_id' => wp_generate_uuid4(),
+                  'auth_version' => 1,
+                  'archive_access' => false,
+              ],
+          ]);
+          echo implode(PHP_EOL, $urls), PHP_EOL;
+          PHP
+          "${wp[@]}" eval-file "$RUNNER_TEMP/lisun-fixtures.php" > "$RUNNER_TEMP/lisun-fixtures"
+      - name: Exercise manual access over HTTP
+        shell: bash
+        run: |
+          set -euo pipefail
+          site="$RUNNER_TEMP/lisun-wordpress"
+          tmp="$RUNNER_TEMP/lisun-http"
+          mkdir -p "$tmp"
+          php -S 127.0.0.1:8080 -t "$site" >"$tmp/server.log" 2>&1 &
+          server=$!
+          trap 'result=$?; kill "$server" 2>/dev/null || true; if ((result)); then cat "$tmp/server.log"; fi' EXIT
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 1 --max-time 10 "$WP_URL/wp-login.php" -o /dev/null
+          mapfile -t urls < "$RUNNER_TEMP/lisun-fixtures"
+          [[ ${#urls[@]} == 2 && ${urls[0]} == "$WP_URL/"* && ${urls[1]} == "$WP_URL/"* ]]
+          assert_status() {
+            local expected=$1 prefix=$2 actual
+            shift 2
+            actual=$(curl -sS --max-time 15 --dump-header "$tmp/$prefix.headers" \
+              -o "$tmp/$prefix.body" -w '%{http_code}' "$@")
+            if [[ "$actual" != "$expected" ]]; then
+              echo "::error::$prefix: expected HTTP $expected, got $actual"
+              exit 1
+            fi
+          }
+          assert_status 401 anonymous "${urls[0]}"
+          assert_status 302 login -c "$tmp/customer.cookies" \
+            --data-urlencode 'lisun_login=1' --data-urlencode 'lisun_username=ci-share-reader' \
+            --data-urlencode 'lisun_password=ci-reader-test-only' "${urls[0]}"
+          assert_status 200 allowed -b "$tmp/customer.cookies" "${urls[0]}"
+          grep -Fq 'LISUN-CI-MANUAL-ALLOWED' "$tmp/allowed.body"
+          assert_status 403 denied -b "$tmp/customer.cookies" "${urls[1]}"
+          if grep -Fq 'LISUN-CI-MANUAL-ALLOWED' "$tmp/anonymous.body" ||
+             grep -Fq 'LISUN-CI-MANUAL-DENIED' "$tmp/denied.body"; then
+            echo "::error::A denied response rendered the restricted fixture"
+            exit 1
+          fi
+      - name: Report authenticated cache policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          headers="$RUNNER_TEMP/lisun-http/allowed.headers"
+          policy=$(grep -i '^cache-control:' "$headers" | cut -d: -f2- | tr -d '\r' || true)
+          if grep -iqE '(^|,)[[:space:]]*private([[:space:]]*(,|$))' <<< "$policy" &&
+             grep -iqE '(^|,)[[:space:]]*no-store([[:space:]]*(,|$))' <<< "$policy"; then
+            echo 'Customer 200 response: private, no-store.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            # The header fix lives in PR #10, not the current master baseline.
+            # Make this a failing check after the application fix is merged.
+            echo '::warning::Customer 200 response lacks private, no-store; enforce this after #10 lands'
+            echo 'Customer cache policy: missing private, no-store (advisory pending #10).' >> "$GITHUB_STEP_SUMMARY"
+          fi
