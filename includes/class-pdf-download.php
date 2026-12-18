@@ -332,44 +332,63 @@ class Lisun_Manual_Pdf_Download {
      */
     public static function prewarm($limit = 2) {
         $out   = ['generated' => 0, 'failed' => 0, 'remaining' => 0];
-        $stale = self::stale_post_ids(500);
-        foreach (array_slice($stale, 0, (int) $limit) as $post_id) {
+        $limit = max(0, (int) $limit);
+        $key = 'lisun_pdf_prewarm_failures';
+        $failed = (array) get_option($key, []);
+        $ready = $retry = [];
+        foreach (self::stale_post_ids() as $pid) {
+            $out['remaining']++;
+            if (isset($failed[$pid])) {
+                $retry[$pid] = true;
+            } elseif (count($ready) < $limit) {
+                $ready[] = $pid;
+            }
+        }
+        // 仅保留仍需生成的失败项，按上次尝试顺序排在新任务后面。
+        $failed = array_intersect_key($failed, $retry);
+        $batch = array_merge($ready, array_slice(array_keys($failed), 0, $limit - count($ready)));
+        foreach ($batch as $post_id) {
             // 模拟下载流程里的令牌签发：chrome 渲染时靠它（且仅限本机）摘掉密码门
             $token = wp_generate_password(40, false, false);
             set_transient('lisun_pdf_t_' . md5($token), ['pid' => (int) $post_id], self::TOKEN_TTL);
-            $file = self::ensure_pdf((int) $post_id, $token);
-            delete_transient('lisun_pdf_t_' . md5($token));
+            try {
+                $file = self::ensure_pdf((int) $post_id, $token);
+            } finally {
+                delete_transient('lisun_pdf_t_' . md5($token));
+            }
+            unset($failed[$post_id]);
             if ($file) {
                 $out['generated']++;
+                $out['remaining']--;
             } else {
+                $failed[$post_id] = true;
                 $out['failed']++;
             }
         }
-        $out['remaining'] = max(0, count($stale) - (int) $limit);
+        update_option($key, $failed, false);
         return $out;
     }
 
     /** 已发布且还没有新鲜缓存 PDF 的手册 ID（按更新时间倒序，优先最新改动的） */
-    private static function stale_post_ids($limit) {
-        $q = new WP_Query([
-            'post_type'      => 'manual',
-            'post_status'    => 'publish',
-            'posts_per_page' => 500,
-            'orderby'        => 'modified',
-            'order'          => 'DESC',
-            'fields'         => 'ids',
-            'no_found_rows'  => true,
-        ]);
-        $ids = [];
-        foreach ((array) $q->posts as $pid) {
-            if (!self::has_fresh_pdf((int) $pid)) {
-                $ids[] = (int) $pid;
+    private static function stale_post_ids() {
+        $page = 1;
+        $size = 500;
+        do {
+            $q = new WP_Query([
+                'post_type'      => 'manual',
+                'post_status'    => 'publish',
+                'posts_per_page' => $size,
+                'paged'          => $page++,
+                'orderby'        => ['modified' => 'DESC', 'ID' => 'DESC'],
+                'fields'         => 'ids',
+                'no_found_rows'  => true,
+            ]);
+            foreach ($q->posts as $pid) {
+                if (!self::has_fresh_pdf((int) $pid)) {
+                    yield (int) $pid;
+                }
             }
-            if (count($ids) >= (int) $limit) {
-                break;
-            }
-        }
-        return $ids;
+        } while (count($q->posts) === $size);
     }
 
     /** 缓存目录（不存在则创建并写 .htaccess 拒绝直连；失败返回 ''） */
