@@ -81,6 +81,12 @@ jobs:
           for script in "${scripts[@]}"; do
             node --check "$script"
           done
+      - name: Install JavaScript regression dependencies
+        shell: bash
+        run: npm ci --no-audit --no-fund
+      - name: Run wrapFigures DOM regression
+        shell: bash
+        run: node tests/wrap-figures-regression.mjs
 
   wordpress-smoke:
     name: WordPress activation and manual access

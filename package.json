@@ -1,0 +1,11 @@
+{
+  "name": "lisun-manual",
+  "private": true,
+  "description": "LISUN manual plugin development checks",
+  "scripts": {
+    "test:js": "node tests/wrap-figures-regression.mjs"
+  },
+  "devDependencies": {
+    "jsdom": "^26.1.0"
+  }
+}

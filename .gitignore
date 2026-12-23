@@ -23,6 +23,9 @@ sync_glossary.py
 # Composer
 vendor/
 
+# Node
+node_modules/
+
 # Python
 venv/
 __pycache__/
