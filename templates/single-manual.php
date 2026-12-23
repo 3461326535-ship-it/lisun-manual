@@ -1269,7 +1269,13 @@ if (!defined('ABSPATH')) {
         function wrapFigure(imgEl, captionEl) {
             var fig = document.createElement('figure');
             fig.className = 'lisun-manual-figure';
-            imgEl.parentNode.insertBefore(fig, imgEl);
+            if (captionEl && captionEl.contains(imgEl)) {
+                // 图文同段（旧格式如 <p><img …>图3-4</p>）：<figure> 必须放到 <p> 外，
+                // 否则下面 captionEl.remove() 会把刚包好的图一起从文档里删掉。
+                captionEl.parentNode.insertBefore(fig, captionEl);
+            } else {
+                imgEl.parentNode.insertBefore(fig, imgEl);
+            }
             fig.appendChild(imgEl);
             if (captionEl) {
                 var cap = document.createElement('figcaption');
@@ -1301,6 +1307,18 @@ if (!defined('ABSPATH')) {
             var txt = p.textContent.trim();
             var isCaption = /^图\s*\d/.test(txt) || /^图片\s*\d/.test(txt) || /^(?:Figure|Figures|Fig\.?|Figs\.?)\s*\d/i.test(txt);
             if (!isCaption || txt.length > 30) return;
+
+            // 图片和图注在同一个 <p> 内：直接把它当图文段处理。
+            // 原逻辑只在前后兄弟节点里找 <img>，找不到就会把“下一张图”当成自己的图，
+            // 并在 captionEl.remove() 时删掉本段自己的图片（连续多图时连环丢图）。
+            var ownImg = p.querySelector('img');
+            if (ownImg) {
+                if (usedImgs.has(ownImg)) return;
+                usedImgs.add(ownImg);
+                wrapFigure(ownImg, p);
+                return;
+            }
+
             var imgContainer = null;
             var node = p.previousElementSibling;
             for (var k = 0; k < 3 && node; k++) {
