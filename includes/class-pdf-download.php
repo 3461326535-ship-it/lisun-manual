@@ -4,10 +4,10 @@
  * 详情页「下载 PDF」按钮 -> 服务端用 chrome-headless-shell 按 @page 打印版式生成 -> 缓存 -> 附件流下载
  *
  * 流程（利用 template_redirect 优先级，天然复用密码门的授权判定）：
- *   1. 浏览器点击按钮     GET /manual/slug/?lisun_pdf=1
+ *   1. 浏览器点击按钮     POST /manual/slug/?lisun_pdf=1
  *      优先级 1 的 Lisun_Manual_Access_Control::access_check 先跑，未授权者只会看到登录页；
- *   2. 优先级 2（本类）：已通过密码门 -> 签发渲染令牌（TOKEN_TTL 600 秒）并 302 回跳；
- *   3. 优先级 2（本类）：带有效令牌 -> 命中缓存或现场生成 -> 以 attachment 下发；
+ *   2. 授权后同一请求直接下载，避免多语言站跳转到主站丢失登录状态。
+ *   3. 仅在缓存未命中时签发本机渲染令牌，生成后清理。
  *   4. chrome 渲染时带 lisun_pdf_render=1&令牌，优先级 0 校验通过后摘掉密码门，
  *      让无 cookie 的 chrome 能拿到完整页面（仅允许 127.0.0.1 本机发起）。
  *
@@ -111,6 +111,37 @@ class Lisun_Manual_Pdf_Download {
     /**
      * chrome 无 cookie 拉取页面：带有效令牌且来自本机时，摘掉密码门
      */
+    private static $locale = '';
+
+    // Only request the canonical manual path on an approved translation host.
+    private static function translated_html($post_id) {
+        $lang = self::$locale;
+        $cookie = $_COOKIE['lisun_manual_auth'] ?? '';
+        if (!is_string($cookie) || !$cookie) return false;
+        $base = 'https://' . $lang . '.lisungroup.com';
+        $url = $base . wp_parse_url(get_permalink($post_id), PHP_URL_PATH);
+        $response = wp_remote_post(add_query_arg('lm_preview', wp_generate_password(24, false, false), $url), [
+            'timeout' => 28, 'redirection' => 0, 'limit_response_size' => 8000000,
+            'headers' => ['Cookie' => 'lisun_manual_auth=' . rawurlencode($cookie), 'Cache-Control' => 'no-store'],
+            'body' => ['lisun_print_preview' => '1'],
+        ]);
+        if (is_wp_error($response) || wp_remote_retrieve_response_code($response) !== 200) return false;
+        $html = wp_remote_retrieve_body($response);
+        if (strtolower(wp_remote_retrieve_header($response, 'content-language')) !== $lang ||
+            !preg_match('~<main[^>]*class="lisun-manual-single"[^>]*>.*?</main>~is', $html, $match) ||
+            strpos($match[0], 'lisun-manual-content') === false) return false;
+        $main = preg_replace('~<(script|iframe|object)\b[^>]*>.*?</\1>~is', '', $match[0]);
+        $main = str_ireplace([$base.'/', 'loading="lazy"'], ['https://www.lisungroup.com/', 'loading="eager"'], $main);
+        preg_match('~<h1[^>]*>(.*?)</h1>~is', $main, $heading);
+        $title = trim(wp_strip_all_tags($heading[1] ?? ''));
+        if (!$title || $title === get_the_title($post_id) && strpos($main, "User's Manual") !== false) return false;
+        $css = file_get_contents(dirname(__DIR__) . '/assets/css/front.css');
+        $label = ['vi'=>'Hướng dẫn sử dụng','ja'=>'取扱説明書'][$lang] ?? strtoupper($lang);
+        return '<!doctype html><html lang="'.esc_attr($lang).'"><head><meta charset="utf-8"><title>'.esc_html($title).'</title><style>'.$css
+            .' @page{@top-left{content:"'.$label.'";font-size:16pt;padding-top:14mm}} img{max-width:100%}</style></head>'
+            .'<body class="single-manual"><div class="lisun-manual-wrap">'.$main.'</div></body></html>';
+    }
+
     public static function maybe_render_page() {
         if (!isset($_GET[self::Q_RENDER]) || !is_singular('manual')) {
             return;
@@ -119,6 +150,16 @@ class Lisun_Manual_Pdf_Download {
         $token   = (string) ($_GET[self::Q_TOKEN] ?? '');
         if (!self::token_valid($token, $post_id, true)) {
             return;
+        }
+        if (isset($_GET['lm_local'])) {
+            $html = get_transient('lm_html_' . md5($_GET[self::Q_TOKEN]));
+            if (!$html) { status_header(503); exit; }
+            self::mark_render_authorized($token, $post_id);
+            nocache_headers();
+            header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data: https://www.lisungroup.com https://www.lisungroup.cn; font-src 'self' data:; base-uri 'none'");
+            header('Content-Type: text/html; charset=UTF-8');
+            if ($html) echo $html;
+            exit;
         }
         /* 记录“本次 Chrome 请求确实通过了令牌 + 本机校验”。generate() 只接受带此标记的
            PDF；若令牌在排队期间失效，access_check 返回 401 页面，这里不会执行 → 不会缓存。 */
@@ -138,20 +179,31 @@ class Lisun_Manual_Pdf_Download {
             return;
         }
         $post_id = (int) get_the_ID();
-        $token   = (string) ($_GET[self::Q_TOKEN] ?? '');
-
-        if (!self::token_valid($token, $post_id, false)) {
-            // 走到这里说明已通过优先级 1 的密码门 -> 放心签发令牌
-            // 注意：回跳必须同时带上 lisun_pdf=1，否则第二跳会被当成普通页面渲染
-            $token = self::issue_token($post_id);
-            wp_safe_redirect(add_query_arg([
-                self::Q_DOWNLOAD => '1',
-                self::Q_TOKEN    => $token,
-            ], get_permalink($post_id)), 302);
+        if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+            status_header(405);
+            header('Allow: POST');
             exit;
         }
-
-        $file = self::ensure_pdf($post_id, $token);
+        if (isset($_GET['lisun_pdf_json'])) {
+            $lang = sanitize_key($_POST['lm_lang'] ?? '');
+            $allowed = explode(' ', 'af am ar az be bg bn bs ca ceb co cs cy da de el eo es et eu fa fi fil fr fy ga gd gl gu ha haw hi hmn hr ht hu hy id ig is it iw he ja jv ka kk km kn ko ku ky la lb lo lt lv mg mi mk ml mn mr ms mt my ne nl no pa pl ps pt ro ru sd si sk sl sm sn so sq sr st su sv sw ta te tg th tl tr uk ur uz vi xh yi yo zh-cn zh-tw zu');
+            if ($_SERVER['REQUEST_METHOD'] !== 'POST' || !in_array($lang, $allowed, true)
+                || ($_SERVER['HTTP_ORIGIN'] ?? '') !== 'https://' . $lang . '.lisungroup.com') {
+                status_header(403);
+                exit;
+            }
+            self::$locale = $lang;
+        }
+        if (self::has_fresh_pdf($post_id)) {
+            $file = self::cache_file_for($post_id);
+        } else {
+            $token = self::issue_token($post_id);
+            try {
+                $file = self::ensure_pdf($post_id, $token);
+            } finally {
+                self::delete_token($token);
+            }
+        }
         if (!$file) {
             wp_die(
                 esc_html(self::$last_error ?: 'PDF 生成失败，请稍后重试 / PDF generation failed.'),
@@ -159,8 +211,6 @@ class Lisun_Manual_Pdf_Download {
                 ['response' => 503]
             );
         }
-        // 一次性令牌：成功交付后立即删除（失败时保留，同一链接可重试）。
-        self::delete_token($token);
         self::send_file($file, $post_id);
     }
 
@@ -286,7 +336,7 @@ class Lisun_Manual_Pdf_Download {
         /* 2026-11-09 清掉同文章的历史缓存（版本升级或正文改动后残留，单份可达数 MB） */
         if ($ok) {
             foreach ((array) glob($dir . '/' . (int) $post_id . '-*.pdf') as $stale) {
-                if ($stale !== $file) {
+                if ($stale !== $file && preg_match('/^[0-9]+-([a-z]{2,3}(?:-[a-z]{2})?-)?(?:[a-f0-9]{32}-)?[a-f0-9]{32}\\.pdf$/', basename($stale), $m) && ($m[1] ?? '') === (self::$locale ? self::$locale . '-' : '')) {
                     @unlink($stale);
                 }
             }
@@ -319,6 +369,15 @@ class Lisun_Manual_Pdf_Download {
         $profile   = sys_get_temp_dir() . '/lisun-chrome-' . getmypid();
         $render    = add_query_arg([self::Q_RENDER => '1', self::Q_TOKEN => $token], $permalink);
 
+        if (self::$locale) {
+            $html = self::translated_html($post_id);
+            if (!$html || !set_transient('lm_html_' . md5($token), $html, 120)) {
+                self::$last_error = 'Translation unavailable';
+                return false;
+            }
+            $render = add_query_arg('lm_local', '1', $render);
+        }
+
         /* 2026-11-10 渲染提速：本站走本机 127.0.0.1（绕过 CDN/公网），
            第三方统计脚本解析到 0.0.0.0 快速失败，避免拖慢 load 事件。 */
         $resolve = ['MAP ' . $host . ' 127.0.0.1'];
@@ -346,7 +405,11 @@ class Lisun_Manual_Pdf_Download {
         }
         // 丢弃上一次尝试遗留的“渲染已授权”标记，只接受本次 Chrome 请求写入的标记。
         delete_transient(self::render_flag_key($token));
-        exec($cmd, $out, $code);
+        try {
+            exec($cmd, $out, $code);
+        } finally {
+            if (self::$locale) delete_transient('lm_html_' . md5($token));
+        }
         self::rrmdir($profile);
 
         /* 关键：Chrome 是否真的拿到了通过令牌校验的说明书页面。
@@ -359,7 +422,7 @@ class Lisun_Manual_Pdf_Download {
         }
 
         // 有效 PDF：至少几 KB、以 %PDF- 开头且尾部有 %%EOF；失败或错误页面都视为生成失败。
-        if ($code !== 0 || !self::is_valid_pdf_file($tmp)) {
+        if ($code !== 0 || !self::is_valid_pdf_file($tmp) || (self::$locale && filesize($tmp) < 15000)) {
             @unlink($tmp);
             if (self::$last_error === '') {
                 self::$last_error = 'PDF 生成失败或返回内容不是有效 PDF。';
@@ -432,6 +495,23 @@ class Lisun_Manual_Pdf_Download {
         }
 
         nocache_headers();
+        // Translation proxies redirect binary attachments to the primary host.
+        if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_GET['lisun_pdf_json']) && $_GET['lisun_pdf_json'] === '1') {
+            header('Content-Type: application/json; charset=utf-8');
+            header('Cache-Control: private, no-store, no-transform');
+            header('X-Content-Type-Options: nosniff');
+            $stream = fopen($file, 'rb');
+            if (!$stream) {
+                status_header(503);
+                exit;
+            }
+            stream_filter_append($stream, 'convert.base64-encode', STREAM_FILTER_READ);
+            echo '{"pdf":"';
+            fpassthru($stream);
+            fclose($stream);
+            echo '"}';
+            exit;
+        }
         header('Content-Type: application/pdf');
         header('Content-Disposition: attachment; filename="' . $ascii . '.pdf"; filename*=UTF-8\'\'' . rawurlencode($name . '.pdf'));
         header('Content-Length: ' . (string) filesize($file));
@@ -637,7 +717,10 @@ class Lisun_Manual_Pdf_Download {
             return '';
         }
         $lang = (string) get_post_meta($post_id, '_lisun_manual_lang', true);
-        return $dir . '/' . self::cache_filename($post_id, $lang, home_url(), self::cache_secret());
+        if (self::$locale) $lang .= '|translated-v2|' . self::$locale;
+        $name = self::cache_filename($post_id, $lang, home_url(), self::cache_secret());
+        if (self::$locale) $name = preg_replace('/^[0-9]+-/', (int) $post_id . '-' . self::$locale . '-', $name);
+        return $dir . '/' . $name;
     }
 
     /** 是否已有新鲜缓存（filemtime 不早于正文最后修改时间） */

@@ -1015,9 +1015,30 @@ if (!defined('ABSPATH')) {
                             e.preventDefault();
                             setState(ICON_SPIN, 'is-loading', isEn ? 'Generating…' : '生成中…');
 
-                            fetch(btn.href, { credentials: 'same-origin' })
+                            var endpoint = new URL(window.location.href);
+                            endpoint.search = '?lisun_pdf=1';
+                            endpoint.hash = '';
+                            var opts = { method: 'POST', credentials: 'same-origin', redirect: 'error', cache: 'no-store' };
+                            var local = endpoint.hostname.match(/^([a-z0-9-]+)[.]lisungroup[.]com$/);
+                            if (local && local[1] !== 'www') {
+                                endpoint.searchParams.set('lisun_pdf_json', '1');
+                                opts.body = new URLSearchParams({lm_lang: local[1]});
+                            }
+                            fetch(endpoint.href, opts)
                                 .then(function (r) {
                                     var ct = (r.headers.get('content-type') || '').toLowerCase();
+                                    if (r.ok && ct.indexOf('application/json') !== -1) {
+                                        return r.json().then(function (data) {
+                                            var raw = atob(data.pdf);
+                                            if (raw.slice(0, 5) !== '%PDF-' || raw.slice(-1024).indexOf('%%EOF') < 0) {
+                                                throw new Error('invalid-pdf');
+                                            }
+                                            var bytes = new Uint8Array(raw.length);
+                                            for (var i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+                                            return { b: new Blob([bytes], { type: 'application/pdf' }),
+                                                     name: (document.querySelector('.lisun-manual-single h1').textContent.trim() || 'manual') + ' - ' + local[1] + '.pdf' };
+                                        });
+                                    }
                                     if (!r.ok || ct.indexOf('pdf') === -1) {
                                         // 回落到登录页 HTML：多半是会话过期/门禁未过
                                         throw new Error(ct.indexOf('html') !== -1 ? 'login' : 'http-' + r.status);
@@ -1269,7 +1290,13 @@ if (!defined('ABSPATH')) {
         function wrapFigure(imgEl, captionEl) {
             var fig = document.createElement('figure');
             fig.className = 'lisun-manual-figure';
-            imgEl.parentNode.insertBefore(fig, imgEl);
+            if (captionEl && captionEl.contains(imgEl)) {
+                // 图文同段（旧格式如 <p><img …>图3-4</p>）：<figure> 必须放到 <p> 外，
+                // 否则下面 captionEl.remove() 会把刚包好的图一起从文档里删掉。
+                captionEl.parentNode.insertBefore(fig, captionEl);
+            } else {
+                imgEl.parentNode.insertBefore(fig, imgEl);
+            }
             fig.appendChild(imgEl);
             if (captionEl) {
                 var cap = document.createElement('figcaption');
@@ -1301,6 +1328,18 @@ if (!defined('ABSPATH')) {
             var txt = p.textContent.trim();
             var isCaption = /^图\s*\d/.test(txt) || /^图片\s*\d/.test(txt) || /^(?:Figure|Figures|Fig\.?|Figs\.?)\s*\d/i.test(txt);
             if (!isCaption || txt.length > 30) return;
+
+            // 图片和图注在同一个 <p> 内：直接把它当图文段处理。
+            // 原逻辑只在前后兄弟节点里找 <img>，找不到就会把“下一张图”当成自己的图，
+            // 并在 captionEl.remove() 时删掉本段自己的图片（连续多图时连环丢图）。
+            var ownImg = p.querySelector('img');
+            if (ownImg) {
+                if (usedImgs.has(ownImg)) return;
+                usedImgs.add(ownImg);
+                wrapFigure(ownImg, p);
+                return;
+            }
+
             var imgContainer = null;
             var node = p.previousElementSibling;
             for (var k = 0; k < 3 && node; k++) {
