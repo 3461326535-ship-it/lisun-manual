@@ -149,4 +149,3 @@
             wrapFigure(img, null);
         });
     })();
-

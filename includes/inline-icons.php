@@ -68,3 +68,23 @@ final class Lisun_Manual_Icons {
         return $tags->get_updated_html();
     }
 }
+
+// Classic editor image details only. Keep the normal post editor free of extra panels.
+add_action('admin_enqueue_scripts', static function ($hook) {
+    if (!in_array($hook, ['post.php', 'post-new.php'], true)) return;
+    $screen = get_current_screen();
+    if (!$screen || $screen->post_type !== 'manual') return;
+    $asset = 'assets/js/manual-icon-checkbox.js';
+    wp_enqueue_script('lisun-manual-icon-checkbox', LISUN_MANUAL_URL . $asset,
+        ['jquery', 'media-views'], filemtime(LISUN_MANUAL_PATH . $asset), true);
+});
+
+/* Match the manual preview without changing the saved attachment dimensions. */
+add_filter('tiny_mce_before_init', static function ($init, $editor_id) {
+    if ($editor_id !== 'content' || !function_exists('get_current_screen')) return $init;
+    $screen = get_current_screen();
+    if (!$screen || $screen->post_type !== 'manual') return $init;
+    $init['content_style'] = ($init['content_style'] ?? '') .
+        ' body#tinymce img.lisun-force-inline{display:inline-block!important;float:none!important;vertical-align:middle!important;width:auto!important;height:auto!important;max-width:min(160px,100%)!important;max-height:52px!important;margin:0 .25em!important;padding:0!important;border:0!important;box-shadow:none!important;}';
+    return $init;
+}, 99, 2);
