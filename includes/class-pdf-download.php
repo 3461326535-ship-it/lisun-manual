@@ -113,6 +113,59 @@ class Lisun_Manual_Pdf_Download {
      */
     private static $locale = '';
 
+    // The translated print document runs without JS. Supply the same markup
+    // as single-manual.php before applying the print rules in front.css.
+    private static function translated_headings($html) {
+        return preg_replace_callback(
+            '~<table\b[^>]*>.*?</table>(*SKIP)(*F)|<h([2-5])\b([^>]*)>(.*?)</h\1>~is',
+            static function ($m) {
+                $text = trim(html_entity_decode(wp_strip_all_tags($m[3]), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+                $level = (int) $m[1] - 1;
+                if (preg_match('/^\s*(?:第)?(\p{Nd}+(?:[.．、٫]\p{Nd}+)*)(?:章|節|节)?[\s.．、。]*/u', $text, $n)) {
+                    $level = min(4, count(preg_split('/[.．、٫]/u', $n[1])));
+                } elseif (!preg_match('/\blisun-num-lv([1-4])\b/', $m[2], $existing)) {
+                    return $m[0];
+                } else {
+                    $level = (int) $existing[1];
+                }
+                $tag = 'h' . ($level + 1);
+                $open = new WP_HTML_Tag_Processor('<' . $tag . $m[2] . '>');
+                if (!$open->next_tag()) return $m[0];
+                $open->add_class('lisun-num-heading');
+                $open->add_class('lisun-num-lv' . $level);
+                $body = $m[3];
+                if ($level === 2 && isset($n[1]) && strpos($body, 'lisun-num-badge') === false) {
+                    $rest = preg_replace('/^((?:\s*<[^>]+>)*)\s*(?:第)?' . preg_quote($n[1], '/') . '(?:節|节)?[\s.．、。]*/u', '$1', $body, 1, $removed);
+                    $body = '<span class="lisun-num-badge">' . esc_html($n[1]) . '</span> '
+                        . ($removed ? $rest : esc_html(substr($text, strlen($n[0]))));
+                }
+                return $open->get_updated_html() . $body . '</' . $tag . '>';
+            },
+            $html
+        ) ?? $html;
+    }
+
+    // Only local code is allowed in the print renderer. Do not run scripts from the translation proxy.
+    private static function print_script($with_video) {
+        $assets = dirname(__DIR__) . '/assets/js/';
+        $js = file_get_contents($assets . 'manual-figures.js') . <<<'JS'
+        document.querySelectorAll('.lisun-manual-content table').forEach(function(table) {
+            if (table.closest('.table-wrapper, .table-scroll-container')) return;
+            var wrapper = document.createElement('div');
+            wrapper.className = 'table-wrapper';
+            var inner = document.createElement('div');
+            inner.className = 'table-scroll-container';
+            table.parentNode.insertBefore(wrapper, table);
+            wrapper.appendChild(inner);
+            inner.appendChild(table);
+        });
+JS;
+        if ($with_video) {
+            $js .= "\n" . file_get_contents($assets . 'qrcode.js') . "\n;" . file_get_contents($assets . 'manual-qr.js');
+        }
+        return str_replace("\r\n", "\n", $js);
+    }
+
     // Only request the canonical manual path on an approved translation host.
     private static function translated_html($post_id) {
         $lang = self::$locale;
@@ -131,15 +184,41 @@ class Lisun_Manual_Pdf_Download {
             !preg_match('~<main[^>]*class="lisun-manual-single"[^>]*>.*?</main>~is', $html, $match) ||
             strpos($match[0], 'lisun-manual-content') === false) return false;
         $main = preg_replace('~<(script|iframe|object)\b[^>]*>.*?</\1>~is', '', $match[0]);
+        $main = self::translated_headings($main);
         $main = str_ireplace([$base.'/', 'loading="lazy"'], ['https://www.lisungroup.com/', 'loading="eager"'], $main);
         preg_match('~<h1[^>]*>(.*?)</h1>~is', $main, $heading);
         $title = trim(wp_strip_all_tags($heading[1] ?? ''));
         if (!$title || $title === get_the_title($post_id) && strpos($main, "User's Manual") !== false) return false;
         $css = file_get_contents(dirname(__DIR__) . '/assets/css/front.css');
-        $label = ['vi'=>'Hướng dẫn sử dụng','ja'=>'取扱説明書'][$lang] ?? strtoupper($lang);
+        $css .= file_get_contents(dirname(__DIR__) . '/assets/css/manual-detail.css');
+        $css .= '@media print {
+            html,body { margin:0; padding:0 }
+            * { box-sizing:border-box }
+            .lisun-video-block h3 { font-weight:400; line-height:1.4 }
+            .lisun-video-qr-url a { color:#333; text-decoration:none; font-size:10pt; overflow-wrap:anywhere }
+            .lisun-dl-sub-title::before { box-sizing:content-box }
+            .lisun-manual-single article > header .lisun-manual-model { line-height:1.45 }
+            .lisun-manual-content .lisun-num-badge { white-space:nowrap }
+            .lisun-manual-content .table-wrapper, .lisun-manual-content .table-scroll-container {
+                overflow:visible!important; min-width:0!important; max-width:100%!important;
+            }
+            .lisun-manual-content .table-scroll-container table { min-width:0!important; max-width:100%!important }
+        }';
+        // Inline CSS has no stylesheet base URL. Embed the original print artwork.
+        foreach (['print-header.png', 'icon-globe.png', 'icon-mail.png'] as $asset) {
+            $png = file_get_contents(dirname(__DIR__) . '/assets/img/' . $asset);
+            if (!$png) return false;
+            $css = str_replace('../img/' . $asset, 'data:image/png;base64,' . base64_encode($png), $css);
+        }
+        preg_match('~<p[^>]*class="lisun-manual-subtitle"[^>]*>(.*?)</p>~is', $main, $sub);
+        $subtitle = trim(html_entity_decode(wp_strip_all_tags($sub[1] ?? ''), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+        $label = ['vi'=>'Hướng dẫn sử dụng','ja'=>'取扱説明書'][$lang] ?? ($subtitle ?: "User's Manual");
+        $size = min(16, max(10, 310 / max(1, mb_strwidth($label, 'UTF-8'))));
+        $label = wp_json_encode($label, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG);
+        $script = self::print_script(strpos($main, 'class="lisun-video-qr-code"') !== false);
         return '<!doctype html><html lang="'.esc_attr($lang).'"><head><meta charset="utf-8"><title>'.esc_html($title).'</title><style>'.$css
-            .' @page{@top-left{content:"'.$label.'";font-size:16pt;padding-top:14mm}} img{max-width:100%}</style></head>'
-            .'<body class="single-manual"><div class="lisun-manual-wrap">'.$main.'</div></body></html>';
+            .' @page{@top-left{content:'.$label.';font-size:'.$size.'pt;padding-top:14mm}} img{max-width:100%}</style></head>'
+            .'<body class="single-manual"><div class="lisun-manual-wrap">'.$main.'</div><script>'.$script.'</script></body></html>';
     }
 
     public static function maybe_render_page() {
@@ -156,7 +235,9 @@ class Lisun_Manual_Pdf_Download {
             if (!$html) { status_header(503); exit; }
             self::mark_render_authorized($token, $post_id);
             nocache_headers();
-            header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data: https://www.lisungroup.com https://www.lisungroup.cn; font-src 'self' data:; base-uri 'none'");
+            $script = self::print_script(strpos((string) $html, 'class="lisun-video-qr-code"') !== false);
+            $hash = base64_encode(hash('sha256', $script, true));
+            header("Content-Security-Policy: default-src 'none'; script-src 'sha256-$hash'; style-src 'unsafe-inline'; img-src 'self' data: https://www.lisungroup.com https://www.lisungroup.cn; font-src 'self' data:; base-uri 'none'");
             header('Content-Type: text/html; charset=UTF-8');
             if ($html) echo $html;
             exit;
@@ -717,7 +798,7 @@ class Lisun_Manual_Pdf_Download {
             return '';
         }
         $lang = (string) get_post_meta($post_id, '_lisun_manual_lang', true);
-        if (self::$locale) $lang .= '|translated-v2|' . self::$locale;
+        if (self::$locale) $lang .= '|translated-v7-layout|' . self::$locale;
         $name = self::cache_filename($post_id, $lang, home_url(), self::cache_secret());
         if (self::$locale) $name = preg_replace('/^[0-9]+-/', (int) $post_id . '-' . self::$locale . '-', $name);
         return $dir . '/' . $name;
