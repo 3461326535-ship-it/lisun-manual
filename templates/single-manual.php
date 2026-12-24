@@ -321,7 +321,7 @@ if (!defined('ABSPATH')) {
                             require_once $video_file;
                         }
                     }
-                    $manual_content = apply_filters('the_content', get_the_content());
+                    $manual_content = apply_filters('the_content', Lisun_Manual_Icons::mark(get_the_content(), get_the_ID()));
                     if (class_exists('Lisun_Manual_Table_Layout')) {
                         $manual_content = Lisun_Manual_Table_Layout::apply_to_content($manual_content);
                     }
@@ -329,6 +329,7 @@ if (!defined('ABSPATH')) {
                     $paired_content = preg_replace_callback(
                         '~<p\b[^>]*>\s*(?<image><img\b[^>]*>)\s*(?:<br\s*/?>\s*)?(?:</p>\s*<p\b[^>]*>\s*)?(?<caption>(?:图(?:片)?|Figures?|Figs?\.?)\s*\d[^<]{0,90})</p>~iu',
                         static function ($pair) {
+                            if (strpos($pair['image'], 'data-lisun-mode="inline"') !== false) return $pair[0];
                             $caption = trim($pair['caption']);
                             if (mb_strlen(html_entity_decode($caption, ENT_QUOTES | ENT_HTML5, 'UTF-8')) > 30) {
                                 return $pair[0];

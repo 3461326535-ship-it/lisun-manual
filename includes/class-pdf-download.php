@@ -798,6 +798,7 @@ JS;
             return '';
         }
         $lang = (string) get_post_meta($post_id, '_lisun_manual_lang', true);
+        if (class_exists('Lisun_Manual_Icons') && Lisun_Manual_Icons::affects_pdf($post_id)) $lang .= '|inline-icons-v1';
         if (self::$locale) $lang .= '|translated-v7-layout|' . self::$locale;
         $name = self::cache_filename($post_id, $lang, home_url(), self::cache_secret());
         if (self::$locale) $name = preg_replace('/^[0-9]+-/', (int) $post_id . '-' . self::$locale . '-', $name);

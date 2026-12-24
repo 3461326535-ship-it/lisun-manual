@@ -2,6 +2,59 @@
         var content = document.querySelector('.lisun-manual-content');
         if (!content) return;
 
+        // Leave captioned illustrations and ordinary standalone photos alone.
+        var iconSelector = 'img:not(.lisun-inline-icon)';
+        function markIcon(img, width, height) {
+            var frame = img.closest('figure, .wp-block-image, .wp-caption');
+            if (frame && frame.querySelectorAll('img').length === 1) {
+                frame.classList.add('lisun-icon-frame');
+                var outer = frame.parentElement.closest('.wp-caption, .wp-block-image');
+                if (outer && outer.querySelectorAll('img').length === 1) outer.classList.add('lisun-icon-frame');
+            }
+            img.classList.add('lisun-inline-icon');
+            img.setAttribute('loading','eager');
+            if (width && height) {
+                var ratio = Math.min(1,160 / width,52 / height);
+                img.style.setProperty('width',Math.max(1,Math.round(width * ratio))+'px','important');
+            }
+        }
+        content.querySelectorAll('img').forEach(function(img) {
+            var mode = img.getAttribute('data-lisun-mode');
+            if (mode === 'large') return;
+            var frame = img.closest('figure, .wp-block-image, .wp-caption');
+            var para = img.closest('p,li,td,th');
+            var text = para ? para.textContent.trim() : '';
+            var next = (frame || para || img).nextElementSibling;
+            var caption = /^(?:图(?:片)?|Figures?|Figs?\.?|Hình|図|Abb\.?)\s*\d/i;
+            var size = (img.getAttribute('data-lisun-icon-size') || '').match(/^(\d+)x(\d+)$/);
+            if (mode === 'inline') {
+                markIcon(img,size && +size[1],size && +size[2]);
+                return;
+            }
+            if (img.hasAttribute('data-lisun-word-large') || caption.test(text) || (frame && frame.querySelector('figcaption, .wp-caption-text')) ||
+                (next && (next.matches('.manual-caption, .wp-caption-text') ||
+                (next.tagName === 'P' && caption.test(next.textContent.trim()))))) return;
+            if (size) { markIcon(img,+size[1],+size[2]); return; }
+            if (!text || frame || img.closest('table')) return;
+            function small(w,h) { return w > 0 && h > 0 && w <= 160 && h <= 52; }
+            var w = Number(img.getAttribute('width')), h = Number(img.getAttribute('height'));
+            if (/^\d+px$/.test(img.style.width)) w = parseInt(img.style.width,10);
+            if (/^\d+px$/.test(img.style.height)) h = parseInt(img.style.height,10);
+            if (small(w,h)) { markIcon(img,w,h); return; }
+            if (w > 160 || h > 52) return;
+            function check() {
+                if (!small(img.naturalWidth,img.naturalHeight)) return;
+                var box = img.closest('figure');
+                if (box && box.querySelector('figcaption')) return;
+                if (box && box.classList.contains('lisun-manual-figure') && box.childNodes.length === 1)
+                    box.replaceWith(img);
+                markIcon(img,img.naturalWidth,img.naturalHeight);
+            }
+            if (img.complete) check();
+            else img.addEventListener('load', check, {once:true});
+        });
+
+
         function wrapFigure(imgEl, captionEl) {
             var fig = document.createElement('figure');
             fig.className = 'lisun-manual-figure';
@@ -47,7 +100,8 @@
             // 图片和图注在同一个 <p> 内：直接把它当图文段处理。
             // 原逻辑只在前后兄弟节点里找 <img>，找不到就会把“下一张图”当成自己的图，
             // 并在 captionEl.remove() 时删掉本段自己的图片（连续多图时连环丢图）。
-            var ownImg = p.querySelector('img');
+            if (p.querySelector('img.lisun-inline-icon')) return;
+            var ownImg = p.querySelector(iconSelector);
             if (ownImg) {
                 if (usedImgs.has(ownImg)) return;
                 usedImgs.add(ownImg);
@@ -58,15 +112,15 @@
             var imgContainer = null;
             var node = p.previousElementSibling;
             for (var k = 0; k < 3 && node; k++) {
-                if (node.tagName === 'FIGURE') { imgContainer = node; break; }
-                if (node.querySelector && node.querySelector('img')) { imgContainer = node; break; }
+                if (node.tagName === 'FIGURE' && !node.classList.contains('lisun-icon-frame')) { imgContainer = node; break; }
+                if (node.querySelector && node.querySelector(iconSelector)) { imgContainer = node; break; }
                 node = node.previousElementSibling;
             }
             if (!imgContainer) {
                 node = p.nextElementSibling;
                 for (var kk = 0; kk < 3 && node; kk++) {
-                    if (node.tagName === 'FIGURE') { imgContainer = node; break; }
-                    if (node.querySelector && node.querySelector('img')) { imgContainer = node; break; }
+                    if (node.tagName === 'FIGURE' && !node.classList.contains('lisun-icon-frame')) { imgContainer = node; break; }
+                    if (node.querySelector && node.querySelector(iconSelector)) { imgContainer = node; break; }
                     node = node.nextElementSibling;
                 }
             }
@@ -82,14 +136,14 @@
                 }
                 return;
             }
-            var rawImg = imgContainer.tagName === 'IMG' ? imgContainer : imgContainer.querySelector('img');
+            var rawImg = imgContainer.tagName === 'IMG' ? imgContainer : imgContainer.querySelector(iconSelector);
             if (!rawImg) return;
             usedImgs.add(rawImg);
             wrapFigure(rawImg, p);
         });
 
         // 无图注的：所有裸 <img> 包上外框
-        content.querySelectorAll('img').forEach(function (img) {
+        content.querySelectorAll(iconSelector).forEach(function (img) {
             if (img.closest('figure')) return;
             if (img.closest('.table-wrapper')) return;
             wrapFigure(img, null);

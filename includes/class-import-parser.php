@@ -1454,6 +1454,13 @@ class Lisun_Manual_Import_Parser {
         return $filepath;
     }
 
+    private $icon_extents = [];
+
+    private function icon_hint($image) {
+        $file = basename(rawurldecode((string)$image->getSource()));
+        return empty($this->icon_extents[$file]) ? '' : array_shift($this->icon_extents[$file]);
+    }
+
     public function parse($filepath) {
         // 步骤 0.5：初始化
         $this->current_filepath = $filepath;
@@ -1514,6 +1521,7 @@ class Lisun_Manual_Import_Parser {
         // 按文件扩展名选择 Reader（.doc 旧格式用 MsDoc，.docx 用 Word2007）
         $actual_filepath = $filepath;
         $ext = strtolower(pathinfo($actual_filepath, PATHINFO_EXTENSION));
+        $this->icon_extents = $ext === 'docx' ? Lisun_Manual_Icons::sizes($actual_filepath) : [];
         $reader_name = ($ext === 'doc') ? 'MsDoc' : 'Word2007';
         try {
             $phpWord = \PhpOffice\PhpWord\IOFactory::load($actual_filepath, $reader_name);
@@ -1953,11 +1961,13 @@ class Lisun_Manual_Import_Parser {
                     break;
 
                 case 'PhpOffice\PhpWord\Element\Image':
+                    $hint = $this->icon_hint($el);
                     $desired = $this->build_image_filename($el);
                     $img_data = $this->get_image_data($el, $desired);
                     if ($img_data && !empty($img_data['url'])) {
                         $result .= sprintf(
-                            '<img src="%s" alt="%s" style="max-width:100%%;height:auto;">',
+                            '<img%s src="%s" alt="%s" style="max-width:100%%;height:auto;">',
+                            $hint,
                             esc_url($img_data['url']),
                             esc_attr($img_data['name'])
                         );
@@ -2329,6 +2339,7 @@ class Lisun_Manual_Import_Parser {
      * 解析图片元素（正文中的图片）
      */
     private function parse_image($image) {
+        $hint = $this->icon_hint($image);
         // 构造规范文件名：doc_code + fig序号，传给上传函数用于策略2兜底
         $desired_filename = $this->build_image_filename($image);
 
@@ -2346,7 +2357,7 @@ class Lisun_Manual_Import_Parser {
         // 构建图片 HTML（保留 wp-image-{id} class 以便 WP 自动生成 srcset）
         $img_class = $image_id ? 'wp-image-' . intval($image_id) : '';
         $block_content = '<figure>';
-        $block_content .= '<img src="' . esc_url($image_url) . '" alt="' . esc_attr($image_name) . '" class="' . $img_class . '">';
+        $block_content .= '<img' . $hint . ' src="' . esc_url($image_url) . '" alt="' . esc_attr($image_name) . '" class="' . $img_class . '">';
         $block_content .= '</figure>';
 
         return $block_content;
