@@ -3,20 +3,22 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { JSDOM } = require('jsdom');
 const read = file => fs.readFileSync(__dirname + '/../' + file, 'utf8');
-const template = read('templates/single-manual.php');
+const pdf = read('includes/class-pdf-download.php');
+const languages = pdf.match(/const TRANSLATION_LANGS = '([^']+)'/)[1];
+const template = read('templates/single-manual.php').replace('<?php echo esc_js(Lisun_Manual_Pdf_Download::TRANSLATION_LANGS); ?>', languages);
 const script = read('assets/js/manual-figures.js');
 const start = template.indexOf('var endpoint = new URL(');
 const end = template.indexOf('fetch(endpoint.href', start);
 assert.ok(start >= 0 && end > start);
 const download = new Function('window', template.slice(start, end) + 'return endpoint;');
-for (const host of ['www', 'vi']) {
+for (const host of ['www', 'demo1', 'web1', 'vi', 'zh-tw']) {
     const url = download({ location: { href: 'https://' + host + '.lisungroup.com/?post_type=manual&p=123&preview=true&lisun_pdf_token=old#section' } });
     assert.equal(url.searchParams.get('post_type'), 'manual');
     assert.equal(url.searchParams.get('p'), '123');
     assert.equal(url.searchParams.get('preview'), 'true');
     assert.equal(url.searchParams.get('lisun_pdf'), '1');
     assert.equal(url.searchParams.has('lisun_pdf_token'), false);
-    assert.equal(url.searchParams.has('lisun_pdf_json'), host === 'vi');
+    assert.equal(url.searchParams.has('lisun_pdf_json'), ['vi', 'zh-tw'].includes(host));
     assert.equal(url.hash, '');
 }
 function render(body) {

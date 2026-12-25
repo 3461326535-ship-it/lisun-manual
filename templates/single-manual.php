@@ -239,7 +239,8 @@ if (!defined('ABSPATH')) {
                             endpoint.hash = '';
                             var opts = { method: 'POST', credentials: 'same-origin', redirect: 'error', cache: 'no-store' };
                             var local = endpoint.hostname.match(/^([a-z0-9-]+)[.]lisungroup[.]com$/);
-                            if (local && local[1] !== 'www') {
+                            var languages = '<?php echo esc_js(Lisun_Manual_Pdf_Download::TRANSLATION_LANGS); ?>'.split(' ');
+                            if (local && languages.indexOf(local[1]) !== -1) {
                                 endpoint.searchParams.set('lisun_pdf_json', '1');
                                 opts.body = new URLSearchParams({lm_lang: local[1]});
                             }

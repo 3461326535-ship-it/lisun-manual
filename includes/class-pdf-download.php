@@ -48,7 +48,7 @@ class Lisun_Manual_Pdf_Download {
     ];
     /* 2026-11-09 缓存版本：生成逻辑变化时 +1，旧缓存自动失效。
        v2 = 加入 PDF 书签（--generate-pdf-document-outline） */
-    const CACHE_VER  = 4;   // v4 = 渲染时屏蔽第三方统计脚本（内容更完整）
+    const CACHE_VER  = 5;   // Shared captions and updated print layout, including manuals without icons.
     /* 2026-11-09 全局排队：同时只允许 1 份生成（单份峰值约 1GB），
        排队等待上限（秒），超时直接失败并让前端提示重试 */
     const GEN_WAIT   = 90;
@@ -98,7 +98,10 @@ class Lisun_Manual_Pdf_Download {
         return (array) apply_filters('lisun_manual_chrome_block_hosts', self::BLOCK_HOSTS);
     }
 
+    public const TRANSLATION_LANGS = 'af am ar az be bg bn bs ca ceb co cs cy da de el eo es et eu fa fi fil fr fy ga gd gl gu ha haw hi hmn hr ht hu hy id ig is it iw he ja jv ka kk km kn ko ku ky la lb lo lt lv mg mi mk ml mn mr ms mt my ne nl no pa pl ps pt ro ru sd si sk sl sm sn so sq sr st su sv sw ta te tg th tl tr uk ur uz vi xh yi yo zh-cn zh-tw zu';
+
     public static function init() {
+        add_action('template_redirect', [__CLASS__, 'authorize_print_preview'], 0);
         add_action('template_redirect', [__CLASS__, 'maybe_render_page'], 0);
         add_action('template_redirect', [__CLASS__, 'maybe_download'], 2);
 
@@ -166,25 +169,55 @@ JS;
         return str_replace("\r\n", "\n", $js);
     }
 
+    // A short-lived POST ticket grants access only to the HTML of this published manual.
+    // Never send a WordPress login cookie to the translation proxy.
+    public static function authorize_print_preview() {
+        if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST'
+            || ($_POST['lisun_print_preview'] ?? '') !== '1'
+            || isset($_GET[self::Q_DOWNLOAD]) || isset($_GET[self::Q_RENDER])
+            || !is_singular('manual')) return;
+        $ticket = $_POST['lm_print_ticket'] ?? '';
+        if (!is_string($ticket) || !preg_match('/^[a-zA-Z0-9]{48}$/D', $ticket)) return;
+        $key = 'lm_preview_' . hash('sha256', $ticket);
+        $id = (int) get_the_ID();
+        if (!$id || (int) get_transient($key) !== $id || get_post_status($id) !== 'publish') return;
+        delete_transient($key);
+        nocache_headers();
+        remove_action('template_redirect', ['Lisun_Manual_Access_Control', 'access_check'], 1);
+    }
+
     // Only request the canonical manual path on an approved translation host.
     private static function translated_html($post_id) {
         $lang = self::$locale;
-        $headers = ['Cache-Control' => 'no-store'];
-        if (get_option('lisun_password_enabled', false)) {
-            $cookie = $_COOKIE['lisun_manual_auth'] ?? '';
-            if (!is_string($cookie) || $cookie === '') return false;
-            $headers['Cookie'] = 'lisun_manual_auth=' . rawurlencode($cookie);
-        }
         $base = 'https://' . $lang . '.lisungroup.com';
         $parts = wp_parse_url(get_permalink($post_id));
         if (!$parts || empty($parts['path']) || $parts['path'][0] !== '/') return false;
         $url = $base . $parts['path'];
         if (!empty($parts['query'])) $url .= '?' . $parts['query'];
-        $response = wp_remote_post(add_query_arg('lm_preview', wp_generate_password(24, false, false), $url), [
-            'timeout' => 28, 'redirection' => 0, 'limit_response_size' => 8000000,
-            'headers' => $headers,
-            'body' => ['lisun_print_preview' => '1'],
-        ]);
+        $headers = ['Cache-Control' => 'no-store'];
+        $body = ['lisun_print_preview' => '1'];
+        $key = null;
+        if (get_option('lisun_password_enabled', false)) {
+            if (current_user_can('manage_options') || current_user_can('edit_post', $post_id)) {
+                if (get_post_status($post_id) !== 'publish') return false;
+                $body['lm_print_ticket'] = wp_generate_password(48, false, false);
+                $key = 'lm_preview_' . hash('sha256', $body['lm_print_ticket']);
+                if (!set_transient($key, (int) $post_id, 60)) return false;
+            } else {
+                $cookie = $_COOKIE['lisun_manual_auth'] ?? '';
+                if (!is_string($cookie) || $cookie === '') return false;
+                $headers['Cookie'] = 'lisun_manual_auth=' . rawurlencode($cookie);
+            }
+        }
+        try {
+            $response = wp_remote_post(add_query_arg('lm_preview', wp_generate_password(24, false, false), $url), [
+                'timeout' => 28, 'redirection' => 0, 'limit_response_size' => 8000000,
+                'headers' => $headers,
+                'body' => $body,
+            ]);
+        } finally {
+            if ($key !== null) delete_transient($key);
+        }
         if (is_wp_error($response) || wp_remote_retrieve_response_code($response) !== 200) return false;
         $html = wp_remote_retrieve_body($response);
         if (strtolower(wp_remote_retrieve_header($response, 'content-language')) !== $lang ||
@@ -274,7 +307,7 @@ JS;
         }
         if (isset($_GET['lisun_pdf_json'])) {
             $lang = sanitize_key($_POST['lm_lang'] ?? '');
-            $allowed = explode(' ', 'af am ar az be bg bn bs ca ceb co cs cy da de el eo es et eu fa fi fil fr fy ga gd gl gu ha haw hi hmn hr ht hu hy id ig is it iw he ja jv ka kk km kn ko ku ky la lb lo lt lv mg mi mk ml mn mr ms mt my ne nl no pa pl ps pt ro ru sd si sk sl sm sn so sq sr st su sv sw ta te tg th tl tr uk ur uz vi xh yi yo zh-cn zh-tw zu');
+            $allowed = explode(' ', self::TRANSLATION_LANGS);
             if ($_SERVER['REQUEST_METHOD'] !== 'POST' || !in_array($lang, $allowed, true)
                 || ($_SERVER['HTTP_ORIGIN'] ?? '') !== 'https://' . $lang . '.lisungroup.com') {
                 status_header(403);
