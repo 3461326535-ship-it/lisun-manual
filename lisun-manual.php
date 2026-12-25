@@ -21,6 +21,8 @@ define('LISUN_MANUAL_PATH', plugin_dir_path(__FILE__));
 define('LISUN_MANUAL_URL', plugin_dir_url(__FILE__));
 define('LISUN_MANUAL_FILE', __FILE__);
 
+require_once LISUN_MANUAL_PATH . 'includes/inline-icons.php';
+
 // Composer autoload（如果存在）
 $composer_autoload = LISUN_MANUAL_PATH . 'vendor/autoload.php';
 if (file_exists($composer_autoload)) {

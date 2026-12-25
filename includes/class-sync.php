@@ -223,7 +223,7 @@ class Lisun_Manual_Sync {
         $source_post = get_post((int) $zh_post_id);
         if ($source_post && isset($source_post->post_content)) {
             $en_content = self::sync_current_source_images(
-                (string) $source_post->post_content,
+                Lisun_Manual_Icons::mark((string) $source_post->post_content, $zh_post_id),
                 (string) $en_content
             );
             if (is_wp_error($en_content)) return $en_content;
@@ -616,7 +616,7 @@ class Lisun_Manual_Sync {
         }
 
         // 同步到远程站（英文页面直接推送，或中文页面首次推送）
-        $push_content = $post->post_content;
+        $push_content = Lisun_Manual_Icons::mark($post->post_content, $post_id);
         if (get_post_meta($post_id, '_lisun_manual_lang', true) === 'en') {
             $push_content = Lisun_Manual_Translate::merge_figure_captions_in_html($push_content);
         }

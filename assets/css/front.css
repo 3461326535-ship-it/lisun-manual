@@ -1630,3 +1630,21 @@ body {
         padding: 8px !important;
     }
 }
+
+
+/* Only marked manual images opt out of the full illustration styles. */
+.lisun-manual-content .lisun-icon-frame.lisun-icon-frame {
+    display:inline !important; background:none !important; border:0 !important;
+    padding:0 !important; margin:0 !important; border-radius:0 !important;
+    content-visibility:visible !important; contain:none !important;
+}
+.lisun-manual-content .lisun-icon-frame figcaption {
+    display:inline !important; margin:0 .3em !important;
+}
+.lisun-manual-content img.lisun-inline-icon.lisun-inline-icon {
+    display:inline-block !important; vertical-align:middle !important;
+    height:auto !important; width:auto; max-width:min(160px,100%) !important;
+    max-height:52px !important; object-fit:contain !important;
+    background:none !important; border:0 !important; border-radius:0 !important;
+    padding:0 !important; margin:0 .25em !important; box-shadow:none !important;
+}
