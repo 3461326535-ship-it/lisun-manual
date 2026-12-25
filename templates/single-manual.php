@@ -232,7 +232,10 @@ if (!defined('ABSPATH')) {
                             }
 
                             var endpoint = new URL(window.location.href);
-                            endpoint.search = '?lisun_pdf=1';
+                            endpoint.searchParams.set('lisun_pdf', '1');
+                            ['lisun_pdf_json', 'lisun_pdf_render', 'lisun_pdf_token', 'lm_local'].forEach(function (key) {
+                                endpoint.searchParams.delete(key);
+                            });
                             endpoint.hash = '';
                             var opts = { method: 'POST', credentials: 'same-origin', redirect: 'error', cache: 'no-store' };
                             var local = endpoint.hostname.match(/^([a-z0-9-]+)[.]lisungroup[.]com$/);

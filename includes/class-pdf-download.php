@@ -169,13 +169,20 @@ JS;
     // Only request the canonical manual path on an approved translation host.
     private static function translated_html($post_id) {
         $lang = self::$locale;
-        $cookie = $_COOKIE['lisun_manual_auth'] ?? '';
-        if (!is_string($cookie) || !$cookie) return false;
+        $headers = ['Cache-Control' => 'no-store'];
+        if (get_option('lisun_password_enabled', false)) {
+            $cookie = $_COOKIE['lisun_manual_auth'] ?? '';
+            if (!is_string($cookie) || $cookie === '') return false;
+            $headers['Cookie'] = 'lisun_manual_auth=' . rawurlencode($cookie);
+        }
         $base = 'https://' . $lang . '.lisungroup.com';
-        $url = $base . wp_parse_url(get_permalink($post_id), PHP_URL_PATH);
+        $parts = wp_parse_url(get_permalink($post_id));
+        if (!$parts || empty($parts['path']) || $parts['path'][0] !== '/') return false;
+        $url = $base . $parts['path'];
+        if (!empty($parts['query'])) $url .= '?' . $parts['query'];
         $response = wp_remote_post(add_query_arg('lm_preview', wp_generate_password(24, false, false), $url), [
             'timeout' => 28, 'redirection' => 0, 'limit_response_size' => 8000000,
-            'headers' => ['Cookie' => 'lisun_manual_auth=' . rawurlencode($cookie), 'Cache-Control' => 'no-store'],
+            'headers' => $headers,
             'body' => ['lisun_print_preview' => '1'],
         ]);
         if (is_wp_error($response) || wp_remote_retrieve_response_code($response) !== 200) return false;
@@ -798,7 +805,7 @@ JS;
             return '';
         }
         $lang = (string) get_post_meta($post_id, '_lisun_manual_lang', true);
-        if (class_exists('Lisun_Manual_Icons') && Lisun_Manual_Icons::affects_pdf($post_id)) $lang .= '|inline-icons-v1';
+        if (class_exists('Lisun_Manual_Icons') && Lisun_Manual_Icons::affects_pdf($post_id)) $lang .= '|inline-icons-v2';
         if (self::$locale) $lang .= '|translated-v7-layout|' . self::$locale;
         $name = self::cache_filename($post_id, $lang, home_url(), self::cache_secret());
         if (self::$locale) $name = preg_replace('/^[0-9]+-/', (int) $post_id . '-' . self::$locale . '-', $name);

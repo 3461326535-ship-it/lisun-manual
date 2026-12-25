@@ -65,7 +65,18 @@
             } else {
                 imgEl.parentNode.insertBefore(fig, imgEl);
             }
-            fig.appendChild(imgEl);
+            if (captionEl && captionEl.contains(imgEl) && captionEl.querySelectorAll('img').length > 1) {
+                // Move the whole group in document order before removing its caption paragraph.
+                captionEl.querySelectorAll('img').forEach(function (image) {
+                    if (!captionEl.contains(image)) return;
+                    var media = image.closest('a, picture');
+                    if (media && media.closest('a')) media = media.closest('a');
+                    fig.appendChild(media && captionEl.contains(media) && !media.textContent.trim() ? media : image);
+                    usedImgs.add(image);
+                });
+            } else {
+                fig.appendChild(imgEl);
+            }
             if (captionEl) {
                 var cap = document.createElement('figcaption');
                 cap.textContent = captionEl.textContent.trim();
@@ -94,7 +105,7 @@
         var usedFigs = new Set(), usedImgs = new Set();
         content.querySelectorAll('p').forEach(function (p) {
             var txt = p.textContent.trim();
-            var isCaption = /^图\s*\d/.test(txt) || /^图片\s*\d/.test(txt) || /^(?:Figure|Figures|Fig\.?|Figs\.?)\s*\d/i.test(txt);
+            var isCaption = /^(?:图(?:片)?|Figures?|Figs?\.?|Hình|図|Abb\.?)\s*\d/i.test(txt);
             if (!isCaption || txt.length > 30) return;
 
             // 图片和图注在同一个 <p> 内：直接把它当图文段处理。
