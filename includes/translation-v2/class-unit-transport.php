@@ -69,11 +69,13 @@ class Lisun_Manual_V2_Unit_Transport {
                                 $format_map[$id] = ['kind' => 'raw', 'raw' => $text_piece];
                                 $xml .= '<ph id="' . $id . '" />';
                             } else {
-                                // [修改时间：2026-11-16 15:40:00 +08:00]
-                                // 数字之间的中文逗号（48，100 / 1.0，1.2）送翻后
-                                // 常被当成标点吞掉，输出成 "48100"。这里先统一
-                                // 成英文逗号加空格，让数字序列在译文里保持分隔。
-                                $text_piece = preg_replace('/(?<=\d)，(?=\d)/u', ', ', $text_piece);
+                                // 连续数字之间的逗号或顿号是列表分隔符。统一为
+                                // 英文逗号加空格，防止翻译引擎将其误判为千位分隔符或吞掉。
+                                $text_piece = preg_replace(
+                                    '/(?<=\d)[\s\x{00A0}\x{202F}]*[，、,][\s\x{00A0}\x{202F}]*(?=\d)/u',
+                                    ', ',
+                                    $text_piece
+                                );
                                 $xml .= self::xml($text_piece);
                             }
                             $last_was_term = false;

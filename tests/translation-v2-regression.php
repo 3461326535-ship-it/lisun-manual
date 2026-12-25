@@ -700,6 +700,78 @@ v2t_test('glossary selection snapshot survives conflict retry and distinguishes 
     v2t_same(['t2'], array_column($explicit, 'term_id'), 'persisted IDs filter to currently valid terms');
 });
 
+v2t_test('numeric lists keep comma and dunhao separators during transport and publication cleanup', function () {
+    $source = '<p>Set the clock to 0，24，48，100，500 or 101、201、401 for the test.</p>';
+    $document = Lisun_Manual_V2_Unit_Extractor::extract($source, 'content');
+    v2t_check(!is_wp_error($document), 'number-list fixture extracts');
+    $prepared = Lisun_Manual_V2_Unit_Transport::prepare($document['units'][0], []);
+    v2t_check(strpos($prepared['xml'], '0, 24, 48, 100, 500') !== false, 'Chinese comma list is separated before translation');
+    v2t_check(strpos($prepared['xml'], '101, 201, 401') !== false, 'dunhao list is separated before translation');
+    v2t_check(strpos($prepared['xml'], '48100') === false, 'adjacent list values are never glued');
+
+    $published = Lisun_Manual_Content_Structure::normalize_numeric_separators(
+        '<p>Set the clock to 0, 24, 48, 100, 500 and 101、201、401.</p>'
+    );
+    v2t_same(
+        '<p>Set the clock to 0, 24, 48, 100, 500 and 101, 201, 401.</p>',
+        $published,
+        'publication cleanup preserves ASCII commas and normalizes Chinese separators'
+    );
+});
+
+v2t_test('table cell rowspan and colspan sync without replacing translated text', function () {
+    $source = '<table><tbody>'
+        . '<tr><th align="center">Symptom</th><th>Cause</th></tr>'
+        . '<tr><td rowspan="2" colspan="1" align="center">No flame</td><td>Gas valve closed</td></tr>'
+        . '<tr><td>Flow too low</td></tr>'
+        . '</tbody></table>';
+    $translated = '<table><tbody>'
+        . '<tr><th align="center">Symptom</th><th>Cause</th></tr>'
+        . '<tr><td align="center">No flame when pressed</td><td>Gas valve closed</td></tr>'
+        . '<tr><td>Flow too low</td></tr>'
+        . '</tbody></table>';
+    $synced = Lisun_Manual_Content_Structure::sync_table_cells($source, $translated);
+    v2t_check(strpos($synced, '<td rowspan="2" colspan="1" align="center">No flame when pressed</td>') !== false,
+        'current source cell attributes are projected while translation text remains intact');
+    v2t_check(strpos($synced, '<td align="center">No flame when pressed') === false,
+        'old cell wrapper without merged rows is replaced');
+
+    $mismatch = '<table><tr><td>only one cell</td></tr></table>';
+    v2t_same($mismatch, Lisun_Manual_Content_Structure::sync_table_cells($source, $mismatch),
+        'mismatched table structure is left unchanged rather than guessed');
+});
+
+v2t_test('planner incremental reuse refreshes table cell wrapper from current source', function () {
+    $source = '<table><tbody>'
+        . '<tr><td rowspan="4" align="center">Ignition button held down</td><td>Cause</td></tr>'
+        . '<tr><td>Second cause</td></tr></tbody></table>';
+    $active = v2t_active($source, 'Burner manual');
+    foreach ($active['units'] as &$unit) {
+        if (($unit['unit_type'] ?? '') === 'td'
+            && strpos((string) ($unit['source_text'] ?? ''), 'Ignition button') !== false) {
+            $unit['target_template'] = '<td align="center">No flame when the ignition button is held down</td>';
+        }
+    }
+    unset($unit);
+
+    $document = Lisun_Manual_V2_Unit_Extractor::extract($source, 'content');
+    $units = $document['units'];
+    $units[] = Lisun_Manual_V2_Unit_Extractor::extract_plain('Burner manual', 'title', 'title');
+    $plan = Lisun_Manual_V2_Planner::plan($units, $active, [], false);
+    $found = false;
+    foreach ($plan['reused'] as $unit) {
+        if (($unit['unit_type'] ?? '') === 'td'
+            && strpos((string) ($unit['target_template'] ?? ''), 'No flame when') !== false) {
+            $found = true;
+            v2t_check(strpos((string) $unit['target_template'], '<td rowspan="4" align="center">') === 0,
+                'reused translation receives current source rowspan wrapper');
+            v2t_check(strpos((string) $unit['target_template'], 'No flame when the ignition button is held down') !== false,
+                'reused English translation is retained');
+        }
+    }
+    v2t_check($found, 'translated table cell is reused instead of calling the provider again');
+});
+
 echo "\n";
 echo sprintf("%d passed, %d failed\n", $GLOBALS['v2t_passed'], $GLOBALS['v2t_failures']);
 if ($GLOBALS['v2t_failures'] > 0) exit(1);

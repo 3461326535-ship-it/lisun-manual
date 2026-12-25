@@ -5,6 +5,8 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
+require_once __DIR__ . '/../class-content-structure.php';
+
 class Lisun_Manual_V2_Planner {
 
     public static function plan($units, $active, $current_terms, $force = false, $force_unit_keys = []) {
@@ -101,6 +103,11 @@ class Lisun_Manual_V2_Planner {
                 (string) $old['target_template'],
                 (string) ($unit['source_html'] ?? ''),
                 trim((string) ($unit['source_text'] ?? '')) === ''
+            );
+            $unit['target_template'] = Lisun_Manual_Content_Structure::sync_unit_wrapper(
+                (string) ($unit['unit_type'] ?? ''),
+                (string) ($unit['source_html'] ?? ''),
+                (string) $unit['target_template']
             );
             $unit['occurrence_signature'] = $prepared['occurrence_signature'];
             $unit['occurrences'] = self::merge_occurrence_fallbacks(
