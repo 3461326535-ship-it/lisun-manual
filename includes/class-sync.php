@@ -9,6 +9,7 @@ if (!defined('ABSPATH')) {
 }
 
 require_once __DIR__ . '/class-table-layout.php';
+require_once __DIR__ . '/class-content-structure.php';
 
 class Lisun_Manual_Sync {
 
@@ -227,6 +228,10 @@ class Lisun_Manual_Sync {
                 (string) $en_content
             );
             if (is_wp_error($en_content)) return $en_content;
+            $en_content = Lisun_Manual_Content_Structure::sync_table_cells(
+                (string) $source_post->post_content,
+                (string) $en_content
+            );
         }
 
         // 本地内容可保留术语锚点，但公开远程站只接收干净正文。
@@ -509,6 +514,11 @@ class Lisun_Manual_Sync {
 
         // 修复旧数据的图注
         $fixed_content = Lisun_Manual_Translate::merge_figure_captions_in_html($en_post->post_content);
+        $fixed_content = Lisun_Manual_Content_Structure::sync_table_cells(
+            (string) $zh_post->post_content,
+            (string) $fixed_content
+        );
+        $local_content_changed = $fixed_content !== (string) $en_post->post_content;
 
         // 重试推送不能重新翻译 SEO。优先使用已有备份，没有就不发送，
         // 避免重试操作因额外 API 请求超时或把中文 SEO 写到远程站。
@@ -542,6 +552,31 @@ class Lisun_Manual_Sync {
         update_post_meta($zh_post_id, '_lisun_manual_remote_id', $remote_id);
         update_post_meta($zh_post_id, '_lisun_manual_sync_status', 'synced');
         update_post_meta($zh_post_id, '_lisun_manual_last_sync', current_time('mysql'));
+
+        // Keep the local English copy aligned with the source-owned cell
+        // structure. Direct write avoids save hooks and does not alter text.
+        if ($local_content_changed) {
+            global $wpdb;
+            $now = current_time('mysql');
+            $saved = $wpdb->update(
+                $wpdb->posts,
+                [
+                    'post_content'      => $fixed_content,
+                    'post_modified'     => $now,
+                    'post_modified_gmt' => get_gmt_from_date($now),
+                ],
+                ['ID' => $en_post_id]
+            );
+            if ($saved === false) {
+                Lisun_Manual_Translate_Log::add([
+                    'zh_page_id' => $zh_post_id, 'en_page_id' => $en_post_id,
+                    'status' => 'local_structure_sync_failed', 'duration' => microtime(true) - $start_time,
+                    'error_msg' => '远程英文正文已更新，但本地英文副本的表格结构写入失败',
+                ]);
+            } else {
+                clean_post_cache($en_post_id);
+            }
+        }
 
         // 推送成功后，把本地英文 post 同步回翻译备份（含按块重新对齐段数据），
         // 让后续增量翻译能复用人工编辑过的英文。
@@ -805,8 +840,8 @@ class Lisun_Manual_Sync {
             },
             $content
         );
-        // 推送前对完整 HTML 再做一次数字统一，覆盖表格等可能未经过文本节点后处理的内容。
-        $content = preg_replace('/(?<![\d,])(\d{1,3}),[\s\x{00A0}\x{202F}]*(\d{3})(?!\d)/u', '$1$2', $content);
+        // 数字列表中的逗号是内容分隔符，推送阶段不再按数字位数删除它们。
+        $content = Lisun_Manual_Content_Structure::normalize_numeric_separators($content);
         if (class_exists('Lisun_Manual_Translate')) {
             Lisun_Manual_Translate::debug_numeric_format('after_push_prepare', $content);
         }

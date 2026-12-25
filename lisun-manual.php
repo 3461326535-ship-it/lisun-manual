@@ -43,6 +43,7 @@ require_once LISUN_MANUAL_PATH . 'includes/class-glossary.php';
 require_once LISUN_MANUAL_PATH . 'includes/class-glossary-apply.php';
 require_once LISUN_MANUAL_PATH . 'includes/translation-v2/class-schema.php';
 require_once LISUN_MANUAL_PATH . 'includes/translation-v2/class-html-tokenizer.php';
+require_once LISUN_MANUAL_PATH . 'includes/class-content-structure.php';
 require_once LISUN_MANUAL_PATH . 'includes/translation-v2/class-unit-extractor.php';
 require_once LISUN_MANUAL_PATH . 'includes/translation-v2/class-term-matcher.php';
 require_once LISUN_MANUAL_PATH . 'includes/translation-v2/class-unit-transport.php';
