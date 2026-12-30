@@ -389,7 +389,7 @@ class Lisun_Manual_V2_Runner {
      * glossary-only apply makes zero DeepL requests and cannot create/delete
      * anchors as a side effect.
      */
-    public static function apply_glossary_only($post_id, $content, $title, $glossary) {
+    public static function apply_glossary_only($post_id, $content, $title, $glossary, $retry_term_ids = null) {
         $active = Lisun_Manual_V2_Repository::get_active_snapshot($post_id);
         if (!$active) return new WP_Error('v2_no_revision', '没有找到 V2 翻译版本，请先完整翻译一次');
         // Revision this job is based on; re-checked under the row lock at commit.
@@ -412,7 +412,7 @@ class Lisun_Manual_V2_Runner {
                 $post_id,
                 (string) $content,
                 (string) $title,
-                false
+                false, [], $retry_term_ids
             );
             if (is_wp_error($incremental)) return $incremental;
             $incremental['source_change_rerouted'] = true;
@@ -445,7 +445,8 @@ class Lisun_Manual_V2_Runner {
                 $content,
                 $title,
                 false,
-                (array) ($boundary['retranslation_units'] ?? [])
+                (array) ($boundary['retranslation_units'] ?? []),
+                $retry_term_ids
             );
         }
         $active_for_apply = $active;
@@ -488,7 +489,8 @@ class Lisun_Manual_V2_Runner {
                     $content,
                     $title,
                     false,
-                    $repair_units
+                    $repair_units,
+                    $retry_term_ids
                 );
             }
             return $slot_repair;
@@ -856,6 +858,52 @@ class Lisun_Manual_V2_Runner {
         }
         // 至少要有一个真正的英文单词，避免把 "1.0"、"≤4Ω" 这类纯符号单元当成英文。
         return (bool) preg_match('/[A-Za-z]{2,}/', $text);
+    }
+
+    /**
+     * Inspect the same title/content slots as the incremental planner, without
+     * consuming a one-shot selection or starting a translation. A document's
+     * revision alone cannot prove that a previous single-term apply covered
+     * every global term. Check the actual slots even at the current revision.
+     */
+    public static function needs_term_update($content, $title, $active, $terms, $selected_id = '') {
+        $watched = [];
+        foreach ($terms as $term) {
+            $id = (string) $term['term_id'];
+            if ($id === $selected_id || Lisun_Manual_Glossary::term_scope($term) === Lisun_Manual_Glossary::SCOPE_GLOBAL) {
+                $watched[$id] = $term;
+            }
+        }
+        if (!$watched) return false;
+
+        $matcher = new Lisun_Manual_V2_Term_Matcher($terms);
+        $existing = array_column($active['occurrences'] ?? [], null, 'occurrence_id');
+        $revision = (int) ($active['revision']['glossary_revision'] ?? 0);
+        $revisions = (array) get_option('lisun_glossary_term_revisions', []);
+        $document = Lisun_Manual_V2_Unit_Extractor::extract((string) $content, 'content');
+        if (is_wp_error($document)) return true; // Let the worker report extraction errors.
+        $units = $document['units'];
+        $units[] = Lisun_Manual_V2_Unit_Extractor::extract_plain((string) $title, 'title', 'title');
+        foreach ($units as $unit) {
+            // Include article terms in longest-match resolution, even when
+            // only global terms are being checked.
+            $prepared = Lisun_Manual_V2_Unit_Transport::prepare($unit, $matcher);
+            foreach ($prepared['occurrences'] as $slot) {
+                $id = $slot['term_id'];
+                if (!isset($watched[$id])) continue;
+                $old = $existing[$slot['occurrence_id']] ?? null;
+                if (!$old) return true;
+                // Provider spelling/case can differ. Don't retry unchanged
+                // slots merely because the stored text differs from the ERP.
+                if ((int) ($revisions[$id] ?? 0) > $revision) {
+                    $target = Lisun_Manual_V2_Term_Matcher::apply_case(
+                        $watched[$id]['en'], $old['case_context'] ?? $slot['case_context']
+                    );
+                    if ($target !== ($old['translated_text'] ?? '')) return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**

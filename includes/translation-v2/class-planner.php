@@ -22,6 +22,8 @@ class Lisun_Manual_V2_Planner {
             $prepared_by_key[$unit['unit_key']] = Lisun_Manual_V2_Unit_Transport::prepare($unit, $unit_terms);
         }
 
+        $term_versions = (array) get_option('lisun_glossary_term_revisions', []);
+        $active_version = (int) ($active['revision']['glossary_revision'] ?? 0);
         $old_units = [];
         $old_occurrences = [];
         if ($active) {
@@ -66,6 +68,17 @@ class Lisun_Manual_V2_Planner {
                 // previously marked translated.
                 $boundary_probe = $old;
                 $boundary_probe['occurrences'] = $old_occurrences[$key] ?? [];
+                // Validate the wording that will actually be rendered. When
+                // only the glossary translation changed, an intact slot can
+                // take the new text locally. Missing slots still fail checks.
+                $fresh = array_column($prepared['occurrences'], 'translated_text', 'occurrence_id');
+                foreach ($boundary_probe['occurrences'] as &$slot) {
+                    $id = $slot['occurrence_id'];
+                    if (isset($fresh[$id]) && (int) ($term_versions[$slot['term_id']] ?? 0) > $active_version) {
+                        $slot['translated_text'] = $fresh[$id];
+                    }
+                }
+                unset($slot);
                 $boundary = Lisun_Manual_V2_Term_Boundary::analyze_unit(
                     $boundary_probe,
                     $matching_terms

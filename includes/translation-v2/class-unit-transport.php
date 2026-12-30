@@ -12,7 +12,9 @@ class Lisun_Manual_V2_Unit_Transport {
     public static function prepare($unit, $terms) {
         $tokens = Lisun_Manual_V2_Html_Tokenizer::tokenize((string) ($unit['inner_html'] ?? ''));
         $pairs = self::strict_pairs($tokens);
-        $matcher = new Lisun_Manual_V2_Term_Matcher($terms);
+        $matcher = $terms instanceof Lisun_Manual_V2_Term_Matcher
+            ? $terms
+            : new Lisun_Manual_V2_Term_Matcher($terms);
         $sequence = 0;
         $format_sequence = 0;
         $format_map = [];
