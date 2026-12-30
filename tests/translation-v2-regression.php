@@ -681,7 +681,7 @@ if (!class_exists('Lisun_Manual_Glossary')) {
     }
 }
 
-v2t_test('global terms: unchanged save and single apply reuse unaffected units', function () {
+v2t_test('global terms: single apply and repeated planning reuse unaffected units', function () {
     $html = '<p>检查电压</p><p>保持不变</p>';
     $title = '大电流注入测试系统';
     $active = v2t_active($html, $title);
@@ -692,7 +692,7 @@ v2t_test('global terms: unchanged save and single apply reuse unaffected units',
     $check = static function ($snapshot, $terms, $selected = '') use ($html, $title) {
         return Lisun_Manual_V2_Runner::needs_term_update($html, $title, $snapshot, $terms, $selected);
     };
-    v2t_check(!$check($active, [$other, $article]), 'unrelated global or excluded product must not queue');
+    v2t_check(!$check($active, [$other, $article]), 'unrelated global or excluded product needs no slot change');
     v2t_check($check($active, [$global]), 'missing title slot even at same glossary revision');
     v2t_check($check($active, [$article], 'a'), 'explicit article term must be retained');
     v2t_check($check($active, [$global, $article], 'a'), 'single apply checks globals too');
@@ -714,7 +714,7 @@ v2t_test('global terms: unchanged save and single apply reuse unaffected units',
         }
         unset($row);
     }
-    v2t_check(!$check($active, $terms), 'repeat save does not queue');
+    v2t_check(!$check($active, $terms), 'repeat check finds no missing slots');
     v2t_same(0, count(Lisun_Manual_V2_Planner::plan($units, $active, $terms)['pending']), 'repeat run reuses all');
     update_option('lisun_glossary_term_revisions', ['g' => 391]);
     $global['en'] = 'New Product Name';

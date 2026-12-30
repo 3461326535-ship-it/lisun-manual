@@ -60,7 +60,7 @@ $GLOBALS['race_active_revision'] = 5;
 $source = file_get_contents(dirname(__DIR__) . '/includes/class-translate.php');
 $fn = strpos($source, 'private static function publish_v2_result(');
 if ($fn === false) { fwrite(STDERR, "FAIL publish_v2_result not found\n"); exit(1); }
-$seo = strpos($source, '$en_seo = self::translate_seo_meta($post_id);', $fn);
+$seo = strpos($source, 'self::translate_seo_meta($post_id,', $fn);
 $push = strpos($source, '$push = Lisun_Manual_Sync::push_translation(', $seo === false ? $fn : $seo);
 if ($seo === false || $push === false) { fwrite(STDERR, "FAIL publish markers not found\n"); exit(1); }
 if (substr_count(substr($source, $seo, $push - $seo), 'verify_v2_publication_snapshot(') < 2) {

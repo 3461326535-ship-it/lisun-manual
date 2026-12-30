@@ -588,30 +588,27 @@ class Lisun_Manual_Translate {
         }
     }
 
-    /** Only explicit editor updates should launch a glossary-only incremental job. */
-    private static function queue_saved_term_changes($post_id, $post) {
-        if (empty($_POST['lisun_auto_translate_settings_present'])
-            || empty($_POST['lisun_auto_translate_incremental'])
-            || !empty($_POST['lisun_auto_translate_retranslate'])
-            || !self::is_user_edit_request($post_id)
-            || !self::translation_v2_enabled()
-            || self::has_active_translation_job($post_id)) {
-            return false;
-        }
-        $terms = Lisun_Manual_Glossary::terms_for_post($post_id);
-        if (!$terms) return false;
-        $active = Lisun_Manual_V2_Repository::get_active_snapshot($post_id);
-        if (!Lisun_Manual_V2_Runner::needs_term_update(
-            $post->post_content, $post->post_title, $active, $terms
-        )) return false;
-
+    /** Both the editor and REST button start the same non-forced job. */
+    private static function start_incremental_push($post_id, &$worker_triggered) {
         $job_id = self::enqueue_incremental_translation_job($post_id);
-        if ($job_id) {
-            self::trigger_queue_worker($post_id);
-        } else {
-            update_post_meta($post_id, '_lisun_manual_last_error', '自动翻译任务入队失败，请打开文章后手动重试');
-        }
-        return true;
+        $worker_triggered = $job_id && self::trigger_queue_worker($post_id);
+        return $job_id;
+    }
+
+    /** Wait for later save hooks (SEO, model, media) and coalesce nested saves. */
+    private static function schedule_editor_incremental_push($post_id) {
+        static $scheduled = [];
+        if (isset($scheduled[$post_id])) return;
+        $scheduled[$post_id] = true;
+        add_action('shutdown', static function () use ($post_id) {
+            $post = get_post($post_id);
+            if (!$post || in_array($post->post_status, ['trash', 'auto-draft'], true)
+                || self::is_en_locked($post_id)
+                || get_post_meta($post_id, '_lisun_auto_translate_mode', true) !== 'incremental') return;
+            if (!self::start_incremental_push($post_id, $worker_triggered)) {
+                update_post_meta($post_id, '_lisun_manual_last_error', '自动翻译任务入队失败，请打开文章后手动重试');
+            }
+        });
     }
 
     /**
@@ -633,7 +630,8 @@ class Lisun_Manual_Translate {
         if (wp_is_post_revision($post_id)) return;
 
         // [修改时间：2026-11-04 15:31:00 +08:00] 保存成功后由服务端直接入持久化队列，页面关闭不影响任务。
-        if (isset($_POST['lisun_auto_translate_settings_present'])) {
+        if (isset($_POST['lisun_auto_translate_settings_present'])
+            && (int) ($_POST['post_ID'] ?? $post_id) === (int) $post_id) {
             $auto_mode = !empty($_POST['lisun_auto_translate_retranslate'])
                 ? 'retranslate'
                 : (!empty($_POST['lisun_auto_translate_incremental']) ? 'incremental' : '');
@@ -653,12 +651,18 @@ class Lisun_Manual_Translate {
             return;
         }
 
+        // Clicking Update with incremental enabled is an explicit request,
+        // including metadata-only edits, retries and completely unchanged saves.
+        // Schedule before any hash shortcut, but retain source cache invalidation.
+        $editor_incremental = ($auto_mode ?? '') === 'incremental'
+            && self::is_user_edit_request($post_id);
+        if ($editor_incremental) self::schedule_editor_incremental_push($post_id);
+
         // 计算当前内容哈希（与 translate_post 存哈希时使用同一基准）
         $current_hash = self::get_content_hash($post->post_content);
         $stored_hash  = get_post_meta($post_id, '_lisun_manual_content_hash', true);
 
         if ($stored_hash && $stored_hash === $current_hash) {
-            self::queue_saved_term_changes($post_id, $post);
             return;
         }
 
@@ -669,7 +673,7 @@ class Lisun_Manual_Translate {
         $v2_matches = self::v2_source_matches_active_revision($post, true);
         if ($v2_matches === true) {
             update_post_meta($post_id, '_lisun_manual_content_hash', $current_hash);
-            if (self::queue_saved_term_changes($post_id, $post)) return;
+            if ($editor_incremental) return;
             if ($old_status === 'pending' && !self::has_active_translation_job($post_id)) {
                 update_post_meta($post_id, '_lisun_manual_sync_status', 'synced');
                 error_log("LISUN Manual: post {$post_id} status repaired to synced; V2 source revision still matches");
@@ -684,7 +688,7 @@ class Lisun_Manual_Translate {
         $v2_reason = (string) (self::$last_v2_comparison['reason'] ?? '');
         if ($v2_reason === 'images_changed' && class_exists('Lisun_Manual_Sync')) {
             // The planner also syncs image tags. Avoid racing a separate push.
-            if (self::queue_saved_term_changes($post_id, $post)) return;
+            if ($editor_incremental) return;
             $media_sync = Lisun_Manual_Sync::sync_local_english_media($post_id, (string) $post->post_content);
             $handled = !is_wp_error($media_sync)
                 && in_array((string) ($media_sync['reason'] ?? ''), ['images_synced', 'already_in_sync'], true);
@@ -743,6 +747,7 @@ class Lisun_Manual_Translate {
         // 保留旧备份用于增量翻译（内容变了但大部分段落可能没变）
         // 不清除备份；translate_post 会对比段 hash 只翻译变化的段
 
+        if ($editor_incremental) return;
         $auto_mode = (string) get_post_meta($post_id, '_lisun_auto_translate_mode', true);
 
         if (in_array($auto_mode, ['incremental', 'retranslate'], true)) {
@@ -3244,6 +3249,7 @@ class Lisun_Manual_Translate {
         if (is_wp_error($snapshot_check)) return $snapshot_check;
 
         $backup = self::get_translation_backup($post_id);
+        $seo_keys = (array) ($backup['seo_source_keys'] ?? []);
         if ($is_glossary_apply) {
             // 术语表应用是纯本地锚点替换：不能因为旧备份没有 SEO 英文值
             // 又进入 translate_seo_meta()，否则一次“应用术语表”会偷偷调用
@@ -3251,8 +3257,14 @@ class Lisun_Manual_Translate {
             $en_seo = (array) ($backup['en_seo'] ?? []);
             self::diagnostic_log('V2 glossary publish post=' . $post_id . ' SEO translation skipped');
         } else {
-            $en_seo = self::translate_seo_meta($post_id);
-            if (is_wp_error($en_seo)) return $en_seo;
+            $plan = self::plan_incremental_seo($post_id, $backup);
+            $seo_keys = $plan['keys'];
+            $en_seo = $plan['reuse'];
+            if ($plan['pending']) {
+                $translated = self::translate_seo_meta($post_id, null, $plan['pending']);
+                if (is_wp_error($translated)) return $translated;
+                $en_seo += array_intersect_key($translated, $plan['pending']);
+            }
         }
         // SEO 本身也是多个远程 LLM 请求。源文或当前 revision 可能在这段
         // 时间内被另一个保存/翻译更新，必须在任何本地/远程写入前重查。
@@ -3261,7 +3273,7 @@ class Lisun_Manual_Translate {
         $tags = wp_get_post_terms($post_id, 'post_tag', ['fields' => 'names']);
         $slug = (string) $post->post_name;
 
-        $local_en_id = self::create_local_en_page($post, $content, $title);
+        $local_en_id = self::create_local_en_page($post, $content, $title, $en_seo);
         if (is_wp_error($local_en_id) || !$local_en_id) {
             $message = is_wp_error($local_en_id) ? $local_en_id->get_error_message() : '本地英文副本创建失败';
             Lisun_Manual_V2_Repository::update_document_state($post_id, 'local_failed', null, $message);
@@ -3275,6 +3287,7 @@ class Lisun_Manual_Translate {
             'en_title_anchored' => $title,
             'en_content' => $content,
             'en_slug' => $slug,
+            'seo_source_keys' => array_intersect_key($seo_keys, $en_seo),
             'en_seo' => $en_seo,
             'en_seo_anchored' => $en_seo,
             'tags' => $tags ?: [],
@@ -4384,21 +4397,13 @@ class Lisun_Manual_Translate {
             return new WP_REST_Response(['success' => false, 'data' => ['message' => '该页面英文已锁定，请先解锁']], 200);
         }
 
-        $job_id = self::enqueue_job($post_id, 'translate');
+        $job_id = self::start_incremental_push($post_id, $worker_triggered);
         if (!$job_id) {
             self::debug_log('REST translate QUEUE_FAILED post=' . $post_id);
             return new WP_REST_Response(['success' => false, 'data' => [
                 'message' => '无法加入翻译队列，请查看 lisun-debug.log',
             ]], 200);
         }
-        set_transient("lisun_trans_{$post_id}", [
-            'step' => 'queued', 'stage' => 'queued', 'progress' => 2,
-            'msg' => '已进入翻译队列，等待开始…', 'time' => time(),
-        ], 600);
-
-        // 直接点击必须启动循环 worker，并优先处理这篇文章；不能被另一个
-        // 页面的 8 秒冷却锁吞掉，否则任务会永久停留在 pending/queued。
-        $worker_triggered = self::trigger_worker(true, $post_id, true);
         self::debug_log('REST translate QUEUED post=' . $post_id
             . ' worker_triggered=' . ($worker_triggered ? 'yes' : 'no'));
 
@@ -9951,7 +9956,7 @@ Translate the given Chinese title to English.
      * @param string  $english_gutenberg 翻译后的 HTML 内容
      * @return int|WP_Error 英文页面 ID
      */
-    private static function create_local_en_page($source_post, $english_gutenberg, $en_title = '') {
+    private static function create_local_en_page($source_post, $english_gutenberg, $en_title = '', $prepared_seo = null) {
         // 多种方式查找已存在的英文页面（防止重复创建）
         $existing_id = get_post_meta($source_post->ID, '_lisun_manual_target_id', true);
         $existing_id = ($existing_id && get_post($existing_id)) ? intval($existing_id) : 0;
@@ -10065,7 +10070,16 @@ Translate the given Chinese title to English.
 
         // 翻译并同步 SEO meta 到英文页面（已有则跳过，强制重译时覆盖）
         $has_seo = get_post_meta($result, 'title', true) || get_post_meta($result, 'description', true);
-        if (!$has_seo || self::$force_retranslate) {
+        if (is_array($prepared_seo)) {
+            // V2 already prepared these values for the remote publication.
+            foreach (['title' => 'title', 'description' => 'description', 'keywords' => 'focus_keyword'] as $key => $rank_key) {
+                if (!isset($prepared_seo[$key])) continue;
+                update_post_meta($result, $key, $prepared_seo[$key]);
+                update_post_meta($result, 'rank_math_' . $rank_key, $prepared_seo[$key]);
+            }
+            $model = get_post_meta($source_post->ID, 'product-no', true);
+            if ($model !== '') update_post_meta($result, 'product-no', $model);
+        } elseif (!$has_seo || self::$force_retranslate) {
             self::translate_seo_meta($source_post->ID, $result);
         }
 
@@ -10197,15 +10211,43 @@ Translate the given Chinese title to English.
         return preg_replace('/\bLISUN\s+Group\b/i', 'LISUN', $text);
     }
 
-    public static function translate_seo_meta($zh_post_id, $en_post_id = null) {
+    /** Reuse only verified source/translation pairs, independently per field. */
+    private static function plan_incremental_seo($post_id, $backup) {
+        $provider = get_option('lisun_llm_provider', 'deepseek');
+        $terms = $provider === 'deepl' && Lisun_Manual_Glossary::is_enabled()
+            ? Lisun_Manual_Glossary::get_all() : [];
+        $keys = $reuse = $pending = [];
+        foreach (['title', 'description', 'keywords'] as $field) {
+            $text = (string) get_post_meta($post_id, $field, true);
+            if ($text === '') continue;
+            $matches = [];
+            foreach ($terms as $term) {
+                $source = trim((string) ($term['zh'] ?? ''));
+                if ($source !== '' && strpos($text, $source) !== false) {
+                    $matches[$source] = (string) ($term['en'] ?? '');
+                }
+            }
+            ksort($matches);
+            $keys[$field] = hash('sha256', serialize([$provider, $text, $matches]));
+            if (!self::$force_retranslate && !empty($backup['en_seo'][$field])
+                && ($backup['seo_source_keys'][$field] ?? '') === $keys[$field]) {
+                $reuse[$field] = $backup['en_seo'][$field];
+            } else {
+                $pending[$field] = $text;
+            }
+        }
+        return compact('keys', 'reuse', 'pending');
+    }
+
+    public static function translate_seo_meta($zh_post_id, $en_post_id = null, $fields = null) {
         $provider = get_option('lisun_llm_provider', 'deepseek');
         self::$last_anchored_seo = [];
         $config = self::get_config();
         if (empty($config['api_key'])) return [];
 
-        $seo_title       = get_post_meta($zh_post_id, 'title', true);
-        $seo_description = get_post_meta($zh_post_id, 'description', true);
-        $seo_keywords    = get_post_meta($zh_post_id, 'keywords', true);
+        $seo_title       = $fields === null ? get_post_meta($zh_post_id, 'title', true) : ($fields['title'] ?? '');
+        $seo_description = $fields === null ? get_post_meta($zh_post_id, 'description', true) : ($fields['description'] ?? '');
+        $seo_keywords    = $fields === null ? get_post_meta($zh_post_id, 'keywords', true) : ($fields['keywords'] ?? '');
         $product_no      = get_post_meta($zh_post_id, 'product-no', true);
 
         // 没有任何 SEO 数据则跳过
