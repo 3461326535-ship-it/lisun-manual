@@ -430,6 +430,7 @@ class Lisun_Manual_Translate {
 
     public static function init() {
         add_action('wp_ajax_lisun_translate_single', [__CLASS__, 'ajax_translate_single']);
+        add_action('wp_ajax_lisun_manual_editor_status', [__CLASS__, 'ajax_editor_status']);
         add_action('wp_ajax_lisun_translate_batch', [__CLASS__, 'ajax_translate_batch']);
         add_action('wp_ajax_lisun_retranslate', [__CLASS__, 'ajax_retranslate']);
         add_action('wp_ajax_lisun_delete_trans_ajax', [__CLASS__, 'ajax_delete_translation']);
@@ -823,77 +824,18 @@ class Lisun_Manual_Translate {
         }
 
         self::repair_glossary_warning_status($post->ID);
-        $status     = get_post_meta($post->ID, '_lisun_manual_sync_status', true);
-        $locked     = self::is_en_locked($post->ID);
+        $locked = self::is_en_locked($post->ID);
         $has_backup = (bool) self::get_translation_backup($post->ID);
-        $remote_id  = get_post_meta($post->ID, '_lisun_manual_remote_id', true);
-        $last_sync  = get_post_meta($post->ID, '_lisun_manual_last_sync', true);
-        $last_error = (string) get_post_meta($post->ID, '_lisun_manual_last_error', true);
-        $term_anomalies = get_post_meta($post->ID, '_lisun_manual_v2_term_anomalies', true);
-        $term_anomalies = is_array($term_anomalies) ? $term_anomalies : [];
-        $glossary_warning = get_post_meta($post->ID, '_lisun_manual_glossary_warning', true);
-        $glossary_warning = is_array($glossary_warning) ? $glossary_warning : [];
-
-        $status_map = [
-            'synced'      => ['label' => __('✓ 已推送至远程站', 'lisun-manual'), 'color' => '#00a32a'],
-            'push_failed' => ['label' => __('⚠ 翻译完成、推送失败', 'lisun-manual'), 'color' => '#d63638'],
-            'translated'  => ['label' => __('已翻译（待推送）', 'lisun-manual'), 'color' => '#d63638'],
-            'failed'      => ['label' => __('✗ 翻译失败', 'lisun-manual'), 'color' => '#d63638'],
-            'pending'     => ['label' => __('待翻译', 'lisun-manual'), 'color' => '#999'],
-        ];
-        $st = $status_map[$status] ?? ['label' => __('待翻译', 'lisun-manual'), 'color' => '#999'];
-        $task_summary = self::task_result_summary($post->ID);
-        if ($task_summary['job_id']) {
-            $colors = ['success' => '#008a20', 'warning' => '#996800', 'error' => '#d63638', 'info' => '#2271b1'];
-            $st = ['label' => esc_html($task_summary['message']), 'color' => $colors[$task_summary['level']] ?? '#2271b1'];
-        }
-
+        $summary = self::task_result_summary($post->ID);
+        // The redirect can render before the save request's shutdown job is queued.
+        $after_save = !empty($_GET['message']) && get_post_meta($post->ID, '_lisun_auto_translate_mode', true);
         ?>
         <div id="lisun-mb-wrap" data-id="<?php echo (int) $post->ID; ?>">
-            <p style="margin:2px 0 8px;">
-                <span id="lisun-mb-status" style="color:<?php echo $st['color']; ?>;font-weight:600;"><?php echo $st['label']; ?></span>
-                <?php if ($locked): ?>
-                    <span style="color:#d63638;font-weight:600;">🔒 <?php _e('已锁定', 'lisun-manual'); ?></span>
-                <?php endif; ?>
-            </p>
-            <?php if (!$task_summary['job_id'] && $last_error && in_array($status, ['failed', 'push_failed', 'synced', 'translated'], true)): ?>
-                <p style="margin:2px 0 8px;padding:6px 8px;color:#8a2424;background:#fff1f1;border-left:3px solid #d63638;font-size:12px;line-height:1.45;">
-                    <strong><?php echo in_array($status, ['synced', 'translated'], true) ? '本次翻译失败，已保留上次译文：' : '失败原因：'; ?></strong><?php echo esc_html($last_error); ?>
-                </p>
-            <?php endif; ?>
-            <?php if (!empty($task_summary['time'])): ?><p style="font-size:12px;color:#777;">本次任务：<?php echo esc_html($task_summary['time']); ?></p><?php endif; ?>
-            <?php if ($glossary_warning): ?>
-                <div style="margin:6px 0 8px;padding:7px 9px;color:#754b12;background:#fff8e5;border-left:3px solid #dba617;font-size:12px;line-height:1.45;">
-                    <strong>⚠ 术语检查待核对：</strong><?php echo esc_html((string) ($glossary_warning['message'] ?? '有术语数量或锚点提示，请人工核对。')); ?>
-                    <?php if (!empty($glossary_warning['expected'])): ?>
-                        <span>可见译文 <?php echo (int) ($glossary_warning['visible'] ?? 0); ?>/<?php echo (int) $glossary_warning['expected']; ?>，稳定锚点 <?php echo (int) ($glossary_warning['stable_anchor'] ?? 0); ?>/<?php echo (int) $glossary_warning['expected']; ?>。</span>
-                    <?php endif; ?>
-                </div>
-            <?php endif; ?>
-            <?php if ($term_anomalies): ?>
-                <div style="margin:6px 0 8px;padding:7px 9px;color:#754b12;background:#fff8e5;border-left:3px solid #dba617;font-size:12px;line-height:1.45;">
-                    <strong>⚠ 术语表检查异常：</strong>有 <?php echo count($term_anomalies); ?> 个段落的英文目标术语数量与中文原文不一致，请人工核对。
-                    <?php $target_id = (int) get_post_meta($post->ID, '_lisun_manual_target_id', true); ?>
-                    <?php if ($target_id): ?>
-                        <a href="<?php echo esc_url(get_edit_post_link($target_id)); ?>" target="_blank" rel="noopener">打开英文译文</a>
-                    <?php endif; ?>
-                    <ul style="margin:4px 0 0 16px;">
-                        <?php foreach (array_slice($term_anomalies, 0, 5) as $anomaly): ?>
-                            <li><?php echo esc_html((string) ($anomaly['source_path'] ?? '段落')); ?>：
-                                <?php foreach ((array) ($anomaly['checks'] ?? []) as $check): ?>
-                                    <?php echo esc_html((string) ($check['target_text'] ?? '目标术语')); ?> <?php echo (int) ($check['actual_count'] ?? 0); ?>/<?php echo (int) ($check['expected_count'] ?? 0); ?>
-                                <?php endforeach; ?>
-                            </li>
-                        <?php endforeach; ?>
-                    </ul>
-                </div>
-            <?php endif; ?>
-            <?php if ($remote_id): ?>
-                <p style="font-size:12px;color:#999;margin:2px 0 8px;"><?php _e('远程 ID', 'lisun-manual'); ?>: <code><?php echo (int) $remote_id; ?></code></p>
-            <?php endif; ?>
-            <?php if ($last_sync): ?>
-                <p style="font-size:12px;color:#999;margin:2px 0 8px;"><?php _e('上次推送', 'lisun-manual'); ?>: <?php echo esc_html($last_sync); ?></p>
-            <?php endif; ?>
+            <div id="lisun-mb-result" aria-live="polite" aria-atomic="true"
+                 data-watch="<?php echo !empty($summary['active']) ? 'active' : ($after_save ? 'saved' : ''); ?>"
+                 data-nonce="<?php echo esc_attr(wp_create_nonce('lisun_editor_status_' . $post->ID)); ?>">
+                <?php self::render_editor_result($post, $summary); ?>
+            </div>
             <p style="margin:8px 0 6px;font-size:12px;line-height:1.4;">
                 <input type="hidden" name="lisun_auto_translate_settings_present" value="1">
                 <label style="display:block;margin-bottom:4px;"><input type="checkbox" name="lisun_auto_translate_incremental" value="1" <?php checked(get_post_meta($post->ID, '_lisun_auto_translate_mode', true), 'incremental'); ?>> 保存后自动增量翻译并推送</label>
@@ -926,6 +868,96 @@ class Lisun_Manual_Translate {
         <?php
     }
 
+    /** Read only the persisted result. A transient may expire or finish before the queue row. */
+    public static function ajax_editor_status() {
+        $post_id = absint($_POST['post_id'] ?? 0);
+        check_ajax_referer('lisun_editor_status_' . $post_id, 'nonce');
+        $post = get_post($post_id);
+        if (!$post || $post->post_type !== 'manual' || !current_user_can('edit_post', $post_id)) {
+            wp_send_json_error(null, 403);
+        }
+        $summary = self::task_result_summary($post_id);
+        ob_start();
+        self::render_editor_result($post, $summary);
+        wp_send_json_success([
+            'active' => $summary['active'],
+            'html' => ob_get_clean(),
+        ]);
+    }
+
+    /** Shared initial and live display. Keep editable fields outside this fragment. */
+    private static function render_editor_result($post, $task_summary) {
+        $status     = get_post_meta($post->ID, '_lisun_manual_sync_status', true);
+        $locked     = self::is_en_locked($post->ID);
+        $remote_id  = get_post_meta($post->ID, '_lisun_manual_remote_id', true);
+        $last_sync  = get_post_meta($post->ID, '_lisun_manual_last_sync', true);
+        $last_error = (string) get_post_meta($post->ID, '_lisun_manual_last_error', true);
+        $term_anomalies = get_post_meta($post->ID, '_lisun_manual_v2_term_anomalies', true);
+        $term_anomalies = is_array($term_anomalies) ? $term_anomalies : [];
+        $glossary_warning = get_post_meta($post->ID, '_lisun_manual_glossary_warning', true);
+        $glossary_warning = is_array($glossary_warning) ? $glossary_warning : [];
+
+        $status_map = [
+            'synced'      => ['label' => __('✓ 已推送至远程站', 'lisun-manual'), 'color' => '#00a32a'],
+            'push_failed' => ['label' => __('⚠ 翻译完成、推送失败', 'lisun-manual'), 'color' => '#d63638'],
+            'translated'  => ['label' => __('已翻译（待推送）', 'lisun-manual'), 'color' => '#d63638'],
+            'failed'      => ['label' => __('✗ 翻译失败', 'lisun-manual'), 'color' => '#d63638'],
+            'pending'     => ['label' => __('待翻译', 'lisun-manual'), 'color' => '#999'],
+        ];
+        $st = $status_map[$status] ?? ['label' => __('待翻译', 'lisun-manual'), 'color' => '#999'];
+        if ($task_summary['job_id']) {
+            $colors = ['success' => '#008a20', 'warning' => '#996800', 'error' => '#d63638', 'info' => '#2271b1'];
+            $st = ['label' => esc_html($task_summary['message']), 'color' => $colors[$task_summary['level']] ?? '#2271b1'];
+        }
+
+        ?>
+            <p style="margin:2px 0 8px;">
+                <span id="lisun-mb-status" style="color:<?php echo $st['color']; ?>;font-weight:600;"><?php echo $st['label']; ?></span>
+                <?php if ($locked): ?>
+                    <span style="color:#d63638;font-weight:600;">🔒 <?php _e('已锁定', 'lisun-manual'); ?></span>
+                <?php endif; ?>
+            </p>
+            <?php if (!$task_summary['job_id'] && $last_error && in_array($status, ['failed', 'push_failed', 'synced', 'translated'], true)): ?>
+                <p style="margin:2px 0 8px;padding:6px 8px;color:#8a2424;background:#fff1f1;border-left:3px solid #d63638;font-size:12px;line-height:1.45;">
+                    <strong><?php echo in_array($status, ['synced', 'translated'], true) ? '本次翻译失败，已保留上次译文：' : '失败原因：'; ?></strong><?php echo esc_html($last_error); ?>
+                </p>
+            <?php endif; ?>
+            <?php if (!empty($task_summary['time'])): ?><p style="font-size:12px;color:#777;">本次任务：<?php echo esc_html($task_summary['time']); ?></p><?php endif; ?>
+            <?php if (!$task_summary['active'] && $glossary_warning): ?>
+                <div style="margin:6px 0 8px;padding:7px 9px;color:#754b12;background:#fff8e5;border-left:3px solid #dba617;font-size:12px;line-height:1.45;">
+                    <strong>⚠ 术语检查待核对：</strong><?php echo esc_html((string) ($glossary_warning['message'] ?? '有术语数量或锚点提示，请人工核对。')); ?>
+                    <?php if (!empty($glossary_warning['expected'])): ?>
+                        <span>可见译文 <?php echo (int) ($glossary_warning['visible'] ?? 0); ?>/<?php echo (int) $glossary_warning['expected']; ?>，稳定锚点 <?php echo (int) ($glossary_warning['stable_anchor'] ?? 0); ?>/<?php echo (int) $glossary_warning['expected']; ?>。</span>
+                    <?php endif; ?>
+                </div>
+            <?php endif; ?>
+            <?php if (!$task_summary['active'] && $term_anomalies): ?>
+                <div style="margin:6px 0 8px;padding:7px 9px;color:#754b12;background:#fff8e5;border-left:3px solid #dba617;font-size:12px;line-height:1.45;">
+                    <strong>⚠ 术语表检查异常：</strong>有 <?php echo count($term_anomalies); ?> 个段落的英文目标术语数量与中文原文不一致，请人工核对。
+                    <?php $target_id = (int) get_post_meta($post->ID, '_lisun_manual_target_id', true); ?>
+                    <?php if ($target_id): ?>
+                        <a href="<?php echo esc_url(get_edit_post_link($target_id)); ?>" target="_blank" rel="noopener">打开英文译文</a>
+                    <?php endif; ?>
+                    <ul style="margin:4px 0 0 16px;">
+                        <?php foreach (array_slice($term_anomalies, 0, 5) as $anomaly): ?>
+                            <li><?php echo esc_html((string) ($anomaly['source_path'] ?? '段落')); ?>：
+                                <?php foreach ((array) ($anomaly['checks'] ?? []) as $check): ?>
+                                    <?php echo esc_html((string) ($check['target_text'] ?? '目标术语')); ?> <?php echo (int) ($check['actual_count'] ?? 0); ?>/<?php echo (int) ($check['expected_count'] ?? 0); ?>
+                                <?php endforeach; ?>
+                            </li>
+                        <?php endforeach; ?>
+                    </ul>
+                </div>
+            <?php endif; ?>
+            <?php if ($remote_id): ?>
+                <p style="font-size:12px;color:#999;margin:2px 0 8px;"><?php _e('远程 ID', 'lisun-manual'); ?>: <code><?php echo (int) $remote_id; ?></code></p>
+            <?php endif; ?>
+            <?php if ($last_sync): ?>
+                <p style="font-size:12px;color:#999;margin:2px 0 8px;"><?php _e('上次推送', 'lisun-manual'); ?>: <?php echo esc_html($last_sync); ?></p>
+            <?php endif; ?>
+        <?php
+    }
+
     /**
      * 文章编辑页内联 JS：把「翻译 & 推送」按钮接到 REST + 轮询进度
      */
@@ -938,6 +970,49 @@ class Lisun_Manual_Translate {
         // 由 $wrap 的 data-id（中文页=自身ID，英文页=对应中文原文ID）统一驱动。
         ?>
         <script>
+        // Automatic saves have no manual button callback. Poll only the read-only
+        // result fragment, independently of jQuery, without reloading the editor.
+        (function () {
+            const panel = document.getElementById('lisun-mb-result');
+            if (!panel || !panel.dataset.watch) return;
+            const wrap = panel.closest('#lisun-mb-wrap');
+            const payload = new URLSearchParams({
+                action: 'lisun_manual_editor_status',
+                post_id: wrap.dataset.id,
+                nonce: panel.dataset.nonce
+            });
+            const started = Date.now();
+            let seenActive = panel.dataset.watch === 'active';
+            let failures = 0;
+            async function refreshResult() {
+                const controller = new AbortController();
+                const timeout = setTimeout(() => controller.abort(), 15000);
+                try {
+                    const response = await fetch(window.ajaxurl, {
+                        method: 'POST', body: payload, cache: 'no-store', signal: controller.signal
+                    });
+                    if (!response.ok) throw new Error('status');
+                    const result = await response.json();
+                    if (!result.success || typeof result.data.html !== 'string') throw new Error('response');
+                    const html = result.data.html.trim();
+                    if (panel.innerHTML.trim() !== html) panel.innerHTML = html;
+                    failures = 0;
+                    if (result.data.active) seenActive = true;
+                    else if (seenActive || Date.now() - started >= 6000) return;
+                } catch (error) {
+                    failures++;
+                } finally {
+                    clearTimeout(timeout);
+                }
+                if (failures >= 5 || Date.now() - started >= 1800000) {
+                    panel.insertAdjacentText('beforeend', '暂时无法确认最新结果，请稍后刷新查看，无需重复提交。');
+                    return;
+                }
+                setTimeout(refreshResult, failures ? 5000 : 2000);
+            }
+            setTimeout(refreshResult, 1500);
+        })();
+
         jQuery(function ($) {
             var $wrap = $('#lisun-mb-wrap');
             if (!$wrap.length) return;
@@ -1058,7 +1133,8 @@ class Lisun_Manual_Translate {
             || (($result['code'] ?? '') === 'glossary_apply_incomplete');
         $anomalies = (array) ($result['term_anomalies'] ?? []);
         if ($state === 'done' && !array_key_exists('term_anomalies', $result)) {
-            $anomalies = (array) get_post_meta($post_id, '_lisun_manual_v2_term_anomalies', true);
+            $saved_anomalies = get_post_meta($post_id, '_lisun_manual_v2_term_anomalies', true);
+            $anomalies = is_array($saved_anomalies) ? $saved_anomalies : [];
         }
         foreach ($anomalies as $anomaly) {
             foreach ((array) ($anomaly['checks'] ?? []) as $check) {
@@ -1084,7 +1160,11 @@ class Lisun_Manual_Translate {
                 ? '译文已推送，但术语检查有待核对项' . ($anomalies ? '（' . count($anomalies) . ' 个段落）' : '') . '，请查看下方明细或术语面板。'
                 : '翻译并推送完成，术语检查通过。';
         }
-        return ['level' => $level, 'message' => $message, 'time' => $time, 'job_id' => $job ? (int) $job->id : 0];
+        return [
+            'level' => $level, 'message' => $message, 'time' => $time,
+            'job_id' => $job ? (int) $job->id : 0,
+            'active' => in_array($state, ['pending', 'queued', 'processing', 'running'], true),
+        ];
     }
 
     public static function render_global_translation_notices() {

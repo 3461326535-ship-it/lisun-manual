@@ -51,6 +51,8 @@ function wp_remote_post($url, $args) {
 }
 $wpdb = new class {
     public $prefix = 'wp_', $insert_id = 0, $jobs = [];
+    public $latest;
+    public function get_row($sql) { return $this->latest; }
     public function get_charset_collate() { return ''; }
     public function prepare($sql, ...$args) { return $sql; }
     public function get_col($sql) { return ['batch_id', 'payload', 'result_json']; }
@@ -92,3 +94,33 @@ check_queue($seo->invoke(null, 42, $backup)['pending'] === ['title' => '产品']
 $meta['description'] = '';
 check_queue(!$seo->invoke(null, 42, $backup)['reuse'], 'removed SEO is not reused');
 echo "Incremental editor and REST parity OK\n";
+
+function __($text) { return $text; }
+function _e($text) { echo $text; }
+function esc_html($text) { return htmlspecialchars($text, ENT_QUOTES, 'UTF-8'); }
+function check_ajax_referer($key, $field) { check_queue($key === 'lisun_editor_status_42' && $field === 'nonce', 'post nonce'); }
+function wp_send_json_success($data) { $GLOBALS['status_result'] = $data; }
+$_POST['post_id'] = 42;
+$wpdb->latest = (object) ['id' => 7, 'status' => 'processing', 'updated_at' => '12:00:00', 'result_json' => '{}'];
+$meta['_lisun_manual_last_sync'] = '11:00:00';
+$meta['_lisun_manual_remote_id'] = 28349;
+Lisun_Manual_Translate::ajax_editor_status();
+check_queue($status_result['active'] && strpos($status_result['html'], '11:00:00') !== false, 'show previous push during work');
+$wpdb->latest->status = 'done';
+$wpdb->latest->updated_at = '12:00:12';
+$meta['_lisun_manual_last_sync'] = '12:00:09';
+Lisun_Manual_Translate::ajax_editor_status();
+check_queue(!$status_result['active'], 'stop after completion');
+foreach (['12:00:12', '12:00:09', '28349', '术语检查通过'] as $text) {
+    check_queue(strpos($status_result['html'], $text) !== false, 'missing live result ' . $text);
+}
+check_queue(strpos($status_result['html'], '<input') === false, 'do not replace editor controls');
+$meta['_lisun_manual_v2_term_anomalies'] = [['source_path' => '<bad>', 'checks' => [['actual_count'=>0, 'expected_count'=>1]]]];
+Lisun_Manual_Translate::ajax_editor_status();
+check_queue(strpos($status_result['html'], '&lt;bad&gt;') !== false, 'escape glossary details');
+$wpdb->latest->status = 'failed';
+$wpdb->latest->error_msg = 'failed';
+Lisun_Manual_Translate::ajax_editor_status();
+check_queue(!$status_result['active'] && strpos($status_result['html'], '12:00:09') !== false, 'failed jobs preserve last success');
+check_queue(count($wpdb->jobs) === 2 && count($workers) === 2, 'status requests never enqueue or trigger workers');
+echo "Live result fragment OK\n";
