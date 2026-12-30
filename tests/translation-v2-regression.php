@@ -670,6 +670,8 @@ v2t_test('repository: stale worker cannot overwrite a newer committed revision',
 if (!class_exists('Lisun_Manual_Glossary')) {
     class Lisun_Manual_Glossary {
         public static $terms = [];
+        const SCOPE_GLOBAL = 'global';
+        public static function term_scope($term) { return $term['scope'] ?? 'article'; }
         public static $default_terms = [];
         public static $clear_calls = 0;
         public static function is_enabled() { return true; }
@@ -678,6 +680,51 @@ if (!class_exists('Lisun_Manual_Glossary')) {
         public static function clear_post_term_override($post_id) { self::$clear_calls++; }
     }
 }
+
+v2t_test('global terms: unchanged save and single apply reuse unaffected units', function () {
+    $html = '<p>检查电压</p><p>保持不变</p>';
+    $title = '大电流注入测试系统';
+    $active = v2t_active($html, $title);
+    $active['revision']['glossary_revision'] = 390;
+    $global = ['term_id' => 'g', 'scope' => 'global', 'zh' => $title, 'en' => 'Bulk Current Injection Test System'];
+    $article = ['term_id' => 'a', 'scope' => 'article', 'zh' => '电压', 'en' => 'Voltage'];
+    $other = ['term_id' => 'o', 'scope' => 'global', 'zh' => '接地电阻', 'en' => 'Ground Resistance'];
+    $check = static function ($snapshot, $terms, $selected = '') use ($html, $title) {
+        return Lisun_Manual_V2_Runner::needs_term_update($html, $title, $snapshot, $terms, $selected);
+    };
+    v2t_check(!$check($active, [$other, $article]), 'unrelated global or excluded product must not queue');
+    v2t_check($check($active, [$global]), 'missing title slot even at same glossary revision');
+    v2t_check($check($active, [$article], 'a'), 'explicit article term must be retained');
+    v2t_check($check($active, [$global, $article], 'a'), 'single apply checks globals too');
+
+    $units = Lisun_Manual_V2_Unit_Extractor::extract($html, 'content')['units'];
+    $units[] = Lisun_Manual_V2_Unit_Extractor::extract_plain($title, 'title', 'title');
+    $terms = [$article, $global];
+    $plan = Lisun_Manual_V2_Planner::plan($units, $active, $terms);
+    v2t_same(2, count($plan['pending']), 'only title and matching paragraph require translation');
+    v2t_same(1, $plan['reuse_count'], 'other paragraph reused');
+    foreach ($plan['pending'] as $pending) {
+        $slot = $pending['occurrences'][0];
+        $slot['unit_key'] = $pending['unit']['unit_key'];
+        $active['occurrences'][] = $slot;
+        foreach ($active['units'] as &$row) {
+            if ($row['unit_key'] !== $slot['unit_key']) continue;
+            $row['occurrence_signature'] = $pending['occurrence_signature'];
+            $row['target_template'] = '{{LISUN_TERM:' . $slot['occurrence_id'] . '}}';
+        }
+        unset($row);
+    }
+    v2t_check(!$check($active, $terms), 'repeat save does not queue');
+    v2t_same(0, count(Lisun_Manual_V2_Planner::plan($units, $active, $terms)['pending']), 'repeat run reuses all');
+    update_option('lisun_glossary_term_revisions', ['g' => 391]);
+    $global['en'] = 'New Product Name';
+    v2t_check($check($active, [$global, $article]), 'changed global wording needs refresh');
+    $updated = Lisun_Manual_V2_Planner::plan($units, $active, [$global, $article]);
+    v2t_same(0, count($updated['pending']), 'wording-only changes use intact slots without MT');
+    $title_key = $units[2]['unit_key'];
+    v2t_same('New Product Name', $updated['reused'][$title_key]['occurrences'][0]['translated_text'], 'new wording rendered');
+    update_option('lisun_glossary_term_revisions', []);
+});
 
 v2t_test('glossary selection snapshot survives conflict retry and distinguishes empty from unspecified', function () {
     Lisun_Manual_Glossary::$terms = [

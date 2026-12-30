@@ -588,6 +588,32 @@ class Lisun_Manual_Translate {
         }
     }
 
+    /** Only explicit editor updates should launch a glossary-only incremental job. */
+    private static function queue_saved_term_changes($post_id, $post) {
+        if (empty($_POST['lisun_auto_translate_settings_present'])
+            || empty($_POST['lisun_auto_translate_incremental'])
+            || !empty($_POST['lisun_auto_translate_retranslate'])
+            || !self::is_user_edit_request($post_id)
+            || !self::translation_v2_enabled()
+            || self::has_active_translation_job($post_id)) {
+            return false;
+        }
+        $terms = Lisun_Manual_Glossary::terms_for_post($post_id);
+        if (!$terms) return false;
+        $active = Lisun_Manual_V2_Repository::get_active_snapshot($post_id);
+        if (!Lisun_Manual_V2_Runner::needs_term_update(
+            $post->post_content, $post->post_title, $active, $terms
+        )) return false;
+
+        $job_id = self::enqueue_incremental_translation_job($post_id);
+        if ($job_id) {
+            self::trigger_queue_worker($post_id);
+        } else {
+            update_post_meta($post_id, '_lisun_manual_last_error', '自动翻译任务入队失败，请打开文章后手动重试');
+        }
+        return true;
+    }
+
     /**
      * save_post_manual 钩子：检测中文内容是否被修改，自动标记翻译过期
      *
@@ -632,7 +658,8 @@ class Lisun_Manual_Translate {
         $stored_hash  = get_post_meta($post_id, '_lisun_manual_content_hash', true);
 
         if ($stored_hash && $stored_hash === $current_hash) {
-            return; // 内容未变
+            self::queue_saved_term_changes($post_id, $post);
+            return;
         }
 
         $old_status = get_post_meta($post_id, '_lisun_manual_sync_status', true);
@@ -642,6 +669,7 @@ class Lisun_Manual_Translate {
         $v2_matches = self::v2_source_matches_active_revision($post, true);
         if ($v2_matches === true) {
             update_post_meta($post_id, '_lisun_manual_content_hash', $current_hash);
+            if (self::queue_saved_term_changes($post_id, $post)) return;
             if ($old_status === 'pending' && !self::has_active_translation_job($post_id)) {
                 update_post_meta($post_id, '_lisun_manual_sync_status', 'synced');
                 error_log("LISUN Manual: post {$post_id} status repaired to synced; V2 source revision still matches");
@@ -655,6 +683,8 @@ class Lisun_Manual_Translate {
         // <img> 标记，零翻译请求，状态置为「已更新，待推送」。
         $v2_reason = (string) (self::$last_v2_comparison['reason'] ?? '');
         if ($v2_reason === 'images_changed' && class_exists('Lisun_Manual_Sync')) {
+            // The planner also syncs image tags. Avoid racing a separate push.
+            if (self::queue_saved_term_changes($post_id, $post)) return;
             $media_sync = Lisun_Manual_Sync::sync_local_english_media($post_id, (string) $post->post_content);
             $handled = !is_wp_error($media_sync)
                 && in_array((string) ($media_sync['reason'] ?? ''), ['images_synced', 'already_in_sync'], true);
@@ -1814,13 +1844,19 @@ class Lisun_Manual_Translate {
 
         $all_glossary = Lisun_Manual_Glossary::get_all();
         $current_glossary = $all_glossary;
+        $allowed_ids = null;
         if ($only_term_id !== '') {
-            $current_glossary = array_values(array_filter($all_glossary, function ($term) use ($only_term_id) {
-                return (string) ($term['term_id'] ?? '') === $only_term_id;
-            }));
-            if (empty($current_glossary)) {
+            if (!isset(Lisun_Manual_Glossary::get_by_id()[$only_term_id])) {
                 return new WP_Error('glossary_term_missing', '术语不存在或已被删除');
             }
+            // Legacy backups can update only existing, identifiable spans.
+            $allowed_ids = [$only_term_id => true];
+            foreach (Lisun_Manual_Glossary::terms_for_post($zh_post_id) as $item) {
+                if (Lisun_Manual_Glossary::term_scope($item) === Lisun_Manual_Glossary::SCOPE_GLOBAL) {
+                    $allowed_ids[$item['term_id']] = true;
+                }
+            }
+            $current_glossary = array_values(array_intersect_key(Lisun_Manual_Glossary::get_by_id(), $allowed_ids));
         }
         $current_hash = md5(json_encode($all_glossary));
         $old_hash = $backup['glossary_hash'] ?? '';
@@ -1899,7 +1935,7 @@ class Lisun_Manual_Translate {
                     . ' 个，共 ' . count($all_anchor_ids) . ' 个）。为避免删除正常译文，已停止应用和推送；请先恢复术语表 ID 或重新翻译一次'
             );
         }
-        $replacement = self::replace_glossary_anchors($anchored_content, $recovery_map, $only_term_id);
+        $replacement = self::replace_glossary_anchors($anchored_content, $recovery_map, $allowed_ids);
         $en_content = self::post_process_translation($replacement['text']);
         $stats = $replacement['stats'];
         self::debug_log('glossary reapply post=' . $zh_post_id
@@ -1923,7 +1959,7 @@ class Lisun_Manual_Translate {
         // 保存更新后的备份（保留段数据供增量翻译使用）
         $en_parts = [];
         foreach ((array) ($backup['en_parts'] ?? []) as $part_idx => $part) {
-            $part_result = self::replace_glossary_anchors(self::restore_escaped_html_structure((string) $part), $recovery_map, $only_term_id);
+            $part_result = self::replace_glossary_anchors(self::restore_escaped_html_structure((string) $part), $recovery_map, $allowed_ids);
             $en_parts[$part_idx] = $part_result['text'];
         }
         self::save_translation_backup($zh_post_id, [
@@ -2141,33 +2177,31 @@ class Lisun_Manual_Translate {
                 $active
             )
             : ['matches' => false, 'reason' => 'source_changed'];
-        $source_change_rerouted = false;
-        if (empty($source_check['matches'])) {
-            $reason = (string) ($source_check['reason'] ?? 'source_changed');
-            // A stale source snapshot invalidates direct glossary materialize,
-            // not the whole translation. Re-run the V2 planner incrementally;
-            // unchanged units are reused and only changed units call DeepL.
+        // An explicitly requested article term may not be associated until
+        // publication succeeds. Keep it in every incremental fallback.
+        $terms = array_column(Lisun_Manual_Glossary::terms_for_post($zh_post_id), null, 'term_id');
+        $terms[$term_id] = $term;
+        $term_ids = array_keys($terms);
+        $content = (string) $post->post_content;
+        $title = (string) $post->post_title;
+        if (empty($source_check['matches']) || $mode === 'incremental'
+            || Lisun_Manual_V2_Runner::needs_term_update($content, $title, $active, $terms, $term_id)) {
+            // Existing slots cannot represent new matches. Plan once for both
+            // the selected term and the post's effective glossary.
             $result = Lisun_Manual_V2_Runner::translate_document(
-                $zh_post_id,
-                (string) $post->post_content,
-                (string) $post->post_title,
-                false
+                $zh_post_id, $content, $title, false, [], $term_ids
             );
-            if (is_wp_error($result)) return $result;
-            $result['source_change_rerouted'] = true;
-            $result['source_change_reason'] = $reason;
-            $source_change_rerouted = true;
-        }
-
-        if (!$source_change_rerouted && $mode === 'incremental') {
-            // A newly added term changes the occurrence signature only in
-            // matching units, so V2 reuses every other unit automatically.
-            $result = Lisun_Manual_V2_Runner::translate_document(
-                $zh_post_id, (string) $post->post_content, (string) $post->post_title, false
-            );
-        } elseif (!$source_change_rerouted) {
+            if (!is_wp_error($result) && empty($source_check['matches'])) {
+                $result['source_change_rerouted'] = true;
+                $result['source_change_reason'] = (string) ($source_check['reason'] ?? 'source_changed');
+            }
+        } else {
+            $direct = array_filter($terms, static function ($item) use ($term_id) {
+                return $item['term_id'] === $term_id
+                    || Lisun_Manual_Glossary::term_scope($item) === Lisun_Manual_Glossary::SCOPE_GLOBAL;
+            });
             $result = Lisun_Manual_V2_Runner::apply_glossary_only(
-                $zh_post_id, (string) $post->post_content, (string) $post->post_title, [$term]
+                $zh_post_id, $content, $title, array_values($direct), $term_ids
             );
         }
         if (is_wp_error($result)) return $result;
@@ -8726,11 +8760,11 @@ RULES:
     }
 
     /** 按当前术语表固定译法替换锚点内容，不调用翻译 API。 */
-    private static function replace_glossary_anchors($html, $recovery_map = [], $only_term_id = '') {
+    private static function replace_glossary_anchors($html, $recovery_map = [], $allowed_ids = null) {
         $current_map = Lisun_Manual_Glossary::get_by_id();
-        if ($only_term_id !== '') {
-            $current_map = isset($current_map[$only_term_id]) ? [$only_term_id => $current_map[$only_term_id]] : [];
-            $recovery_map = isset($recovery_map[$only_term_id]) ? [$only_term_id => $recovery_map[$only_term_id]] : [];
+        if ($allowed_ids !== null) {
+            $current_map = array_intersect_key($current_map, $allowed_ids);
+            $recovery_map = array_intersect_key($recovery_map, $allowed_ids);
         }
         $map = array_merge((array) $recovery_map, $current_map);
         $stats = ['updated' => 0, 'orphaned' => 0, 'recovered' => 0, 'anchors' => 0, 'changed_terms' => []];
