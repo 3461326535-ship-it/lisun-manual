@@ -295,6 +295,39 @@ JS;
 
     /* ---------------- 下载通道 ---------------- */
 
+    /**
+     * PHP-only entry point for an already authorized business workflow.
+     * No HTTP hooks. The caller must recheck session and product access
+     * for this exact manual at download time. Never expose render tokens.
+     * On success send_file ends the request. On failure return WP_Error.
+     */
+    public static function deliver_authorized_manual($post_id, callable $authorize) {
+        $post_id = (int) $post_id;
+        if ($post_id <= 0 || get_post_type($post_id) !== 'manual'
+            || get_post_status($post_id) !== 'publish' || $authorize($post_id) !== true) {
+            return new WP_Error('manual_access_denied');
+        }
+        $file = self::cache_file_for($post_id);
+        if (!$file || !self::has_fresh_pdf($post_id) || !self::is_valid_pdf_file($file)) {
+            if ($file && is_file($file) && !self::is_valid_pdf_file($file)) {
+                self::delete_cached_pdf($post_id);
+            }
+            $token = self::issue_token($post_id);
+            try {
+                $file = self::ensure_pdf($post_id, $token);
+            } finally {
+                self::delete_token($token);
+            }
+        }
+        if (!self::is_valid_pdf_file($file) || !self::has_fresh_pdf($post_id)) {
+            return new WP_Error('manual_pdf_unavailable');
+        }
+        if ($authorize($post_id) !== true || get_post_status($post_id) !== 'publish') {
+            return new WP_Error('manual_access_denied');
+        }
+        self::send_file($file, $post_id);
+    }
+
     public static function maybe_download() {
         if (!isset($_GET[self::Q_DOWNLOAD]) || !is_singular('manual')) {
             return;
